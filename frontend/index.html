@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RERA Inspector</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">RI</div>
+      <div><div class="brand-name">RERA Inspector</div><div class="brand-sub">Project risk assessment</div></div>
+    </div>
+    <nav id="nav">
+      <a href="#/" data-route="">Dashboard</a>
+      <a href="#/projects" data-route="projects">Projects</a>
+      <a href="#/compare" data-route="compare">Compare</a>
+      <a href="#/builders" data-route="builders">Builders</a>
+      <a href="#/ai" data-route="ai">AI Workbench <span id="pending-badge" class="badge hidden"></span></a>
+      <a href="#/watchlist" data-route="watchlist">Watchlist <span id="notif-badge" class="badge hidden"></span></a>
+      <a href="#/sql" data-route="sql">SQL Explorer</a>
+      <a href="#/scoring" data-route="scoring">Scoring Model</a>
+    </nav>
+    <div class="sidebar-foot">
+      <div id="ai-mode" class="ai-mode"></div>
+      <p class="disclaimer">Highlights issues for further investigation. Not a guarantee of project safety and not a substitute for official verification or professional advice.</p>
+    </div>
+  </aside>
+  <main id="app"><div class="loading">Loading…</div></main>
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
