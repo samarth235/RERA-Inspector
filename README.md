@@ -14,7 +14,7 @@ PostgreSQL stores verified project records and computes an explainable 0-100 **p
 | Backend | Python 3.10+, FastAPI, psycopg2 |
 | AI explainer | Gemini (`gemini-3.8-flash`) on Vertex AI, `google-genai` SDK. Falls back to an offline rule-based engine |
 | ML | scikit-learn (HistGradientBoosting, IsolationForest), rapidfuzz |
-| Frontend | HTML, CSS, JavaScript, Chart.js |
+| Frontend | React 18 + React Router, Vite, Chart.js |
 
 ## Setup
 
@@ -28,9 +28,15 @@ python -m venv .venv
 # 2. PostgreSQL 16 + MongoDB 7, scrape the Karnataka RERA portal, load and score
 ./scripts/setup_db.sh                             # DETAIL_LIMIT=1000 by default
 
-# 3. Run
+# 3. Frontend (Node 18+): build once; FastAPI serves frontend/dist
+cd frontend && npm install && npm run build && cd ..
+
+# 4. Run
 .venv/bin/uvicorn backend.main:app --reload
 ```
+
+For frontend development run `npm run dev` in `frontend/` (http://localhost:5173, proxies `/api` to :8000).
+`python -m tests.test_api` smoke-tests every endpoint against the live database.
 
 The scrape is polite (1.5 s between requests) and resumable: pages already stored in MongoDB are not
 fetched again. `python -m etl` alone rebuilds the `rera` schema from what is stored (about 4 minutes).
@@ -71,7 +77,9 @@ backend/main.py          REST API + serves the frontend
 backend/pipeline.py      AI run -> validate -> stage -> review -> promote
 backend/ai.py            Claude API calls (structured JSON output) + offline fallback
 backend/showcase.py      read-only queries for the SQL Explorer page
-frontend/                single-page UI
+frontend/                React app (src/pages: search, project dossier, builders, compare, watchlist,
+                         review queue, SQL Explorer, scoring method)
+tests/test_api.py        API smoke test
 samples/                 example documents to upload in the AI Workbench
 ```
 

@@ -10,6 +10,15 @@ SET search_path TO rera, public;
 CREATE OR REPLACE FUNCTION clamp100(v NUMERIC) RETURNS NUMERIC
 LANGUAGE sql IMMUTABLE AS $$ SELECT LEAST(100, GREATEST(0, ROUND(v, 2))) $$;
 
+-- Helper: rupees in Indian units for flag text (114.37 crore, 3.39 lakh)
+CREATE OR REPLACE FUNCTION inr_text(v NUMERIC) RETURNS TEXT
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE WHEN v IS NULL THEN 'n/a'
+                WHEN abs(v) >= 1e7 THEN '₹' || to_char(v / 1e7, 'FM999G990D00') || ' crore'
+                WHEN abs(v) >= 1e5 THEN '₹' || to_char(v / 1e5, 'FM990D00') || ' lakh'
+                ELSE '₹' || to_char(v, 'FM99G990') END
+$$;
+
 -- ---------------------------------------------------------------------
 -- Latest health score per project (DISTINCT ON)
 -- ---------------------------------------------------------------------
@@ -319,18 +328,18 @@ BEGIN
     IF f.project_id IS NOT NULL THEN
         IF v_outstanding > 0.4 * f.est_total_cost THEN
             INSERT INTO red_flag VALUES (v_score_id, 'HIGH_DEBT', 'Medium',
-                format('Outstanding loans ₹%s exceed 40%% of estimated cost ₹%s',
-                       v_outstanding, f.est_total_cost));
+                format('Outstanding loans %s exceed 40%% of estimated cost %s',
+                       inr_text(v_outstanding), inr_text(f.est_total_cost)));
         END IF;
         IF f.amount_collected > 0 AND f.amount_withdrawn > f.amount_collected * 1.10 THEN
             INSERT INTO red_flag VALUES (v_score_id, 'WITHDRAWN_EXCEEDS_COLLECTED', 'Medium',
-                format('Withdrawn ₹%s from the project account vs ₹%s collected from buyers',
-                       f.amount_withdrawn, f.amount_collected));
+                format('Withdrawn %s from the project account vs %s collected from buyers',
+                       inr_text(f.amount_withdrawn), inr_text(f.amount_collected)));
         END IF;
         IF f.amount_withdrawn > f.cost_incurred * 1.05 THEN
             INSERT INTO red_flag VALUES (v_score_id, 'EXCESS_WITHDRAWAL', 'High',
-                format('Withdrawn ₹%s from escrow but only ₹%s cost incurred',
-                       f.amount_withdrawn, f.cost_incurred));
+                format('Withdrawn %s from the project account but only %s cost incurred',
+                       inr_text(f.amount_withdrawn), inr_text(f.cost_incurred)));
         END IF;
     END IF;
 
