@@ -62,7 +62,9 @@ db/03_reference.sql      approval types, complaint categories, work items, score
 scraper/                 K-RERA portal scraper -> MongoDB rera_raw (raw_pages, project_index)
 etl/parse.py             portal HTML -> dicts (both portal page layouts)
 etl/load.py              dicts -> PostgreSQL (rera schema) + MongoDB projects / etl_rejects
-scripts/setup_db.sh      docker compose up + scrape + load
+ml/                      complaint matching, distress model, QPR anomaly finder
+db/04_ml.sql             ML result tables and views
+scripts/setup_db.sh      docker compose up + scrape + load + ML
 docker-compose.yml       PostgreSQL 16 + MongoDB 7
 backend/main.py          REST API + serves the frontend
 backend/pipeline.py      AI run -> validate -> stage -> review -> promote
@@ -125,6 +127,29 @@ Each component is scored 0-100 by rules in `db/02_logic.sql`. The components are
 Risk band: **Low** ≥ 75, **Moderate** ≥ 50, **High** < 50.
 
 Every rule that fires also writes a `red_flag` row, so each score can be audited. Examples: `PENDING_APPROVAL`, `CONSTRUCTION_DELAY`, `LOW_SALES`, `UNRESOLVED_COMPLAINTS`, `ESCROW_NON_COMPLIANT`, `EXCESS_WITHDRAWAL`.
+
+## ML layer (`python -m ml`)
+
+Three jobs, one transaction. Results live in `ml_model`, `ml_prediction`, `ml_contribution` and
+`ml_anomaly` (`db/04_ml.sql`); pickled models and metrics go to MongoDB `ml_artifacts`. ML never sets the
+health score: `compute_health_score()` turns its output into red flags, so it stays auditable evidence.
+
+| Job | Type | What it does |
+|---|---|---|
+| Entity match (finder) | fuzzy matching (rapidfuzz) | Links complaints to the project/builder they name. Tuned for precision: whole-name match, phase numbers must agree, builder names compared on their distinctive words. Stores `match_confidence`. |
+| Distress model (evaluator) | supervised, HistGradientBoosting | Probability that a project ends up withdrawn/revoked, more than 12 months late, or complained about. Uses only facts known on its approval date. Per-project explanations by occlusion in `ml_contribution`. |
+| QPR anomalies (finder) | unsupervised, Isolation Forest | Flags the ~5% of quarterly reports with the most unusual money/progress ratios (e.g. withdrawn far more than buyers paid in, progress going backwards), with the reason in words. |
+
+Evaluation of the distress model (labels are real outcomes, 6,649 projects):
+
+| | AUC | Brier | Logistic baseline AUC |
+|---|---|---|---|
+| 5-fold cross-validation | 0.72 | 0.19 | 0.69 |
+| Temporal: train 2017-2020, test 2021+ | 0.67 | 0.26 | 0.65 |
+
+Calibration is close (predicted 0.70 -> observed 0.70). The ML band is High at >= 0.85: 98% of projects
+above that line with a known outcome were in distress. `v_rule_vs_ml` lists projects where the
+rule score and the model disagree.
 
 ## AI workflow
 

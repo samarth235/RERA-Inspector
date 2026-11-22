@@ -79,6 +79,9 @@ DECLARE
     v_reg_valid     DATE;
     v_completed     BOOLEAN;
     v_stamp         TIMESTAMPTZ;
+    -- ML evidence (tables from 04_ml.sql; empty until `python -m ml` has run)
+    v_anom          RECORD;
+    v_ml            RECORD;
 BEGIN
     SELECT * INTO p FROM project WHERE project_id = p_project_id;
     IF NOT FOUND THEN
@@ -329,6 +332,28 @@ BEGIN
                 format('Withdrawn ₹%s from escrow but only ₹%s cost incurred',
                        f.amount_withdrawn, f.cost_incurred));
         END IF;
+    END IF;
+
+    -- ---------------- ML evidence: flags only, never changes the numeric score ----------------
+    SELECT a.reason, a.quarter_end, m.version INTO v_anom
+      FROM ml_anomaly a JOIN ml_model m ON m.model_id = a.model_id AND m.is_active
+     WHERE a.project_id = p_project_id AND a.is_anomaly AND a.quarter_end <= p_as_of;
+    IF FOUND THEN
+        INSERT INTO red_flag VALUES (v_score_id, 'QPR_ANOMALY', 'Medium',
+            format('Unusual QPR financials (quarter ending %s): %s [anomaly model %s]',
+                   v_anom.quarter_end, v_anom.reason, v_anom.version));
+    END IF;
+
+    SELECT r.probability, r.version, c.feature INTO v_ml
+      FROM v_ml_risk r
+      LEFT JOIN ml_prediction mp ON mp.project_id = r.project_id AND mp.model_id = r.model_id
+      LEFT JOIN LATERAL (SELECT feature FROM ml_contribution x WHERE x.prediction_id = mp.prediction_id
+                          ORDER BY x.delta DESC LIMIT 1) c ON TRUE
+     WHERE r.project_id = p_project_id AND r.ml_band = 'High';
+    IF FOUND THEN
+        INSERT INTO red_flag VALUES (v_score_id, 'ML_HIGH_DISTRESS_RISK', 'Medium',
+            format('Model %s puts the chance of distress at %s%% (largest factor: %s)',
+                   v_ml.version, ROUND(v_ml.probability * 100), COALESCE(v_ml.feature, 'n/a')));
     END IF;
 
     RETURN v_score_id;

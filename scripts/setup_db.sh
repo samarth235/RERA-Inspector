@@ -9,3 +9,4 @@ docker compose up -d --wait
 "$PY" -m scraper index
 "$PY" -m scraper details --limit "${DETAIL_LIMIT:-1000}"
 "$PY" -m etl
+"$PY" -m ml

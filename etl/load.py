@@ -149,7 +149,7 @@ class Loader:
 
     # ---- schema
     def rebuild_schema(self):
-        for f in ("01_schema.sql", "02_logic.sql", "03_reference.sql"):
+        for f in ("01_schema.sql", "02_logic.sql", "03_reference.sql", "04_ml.sql"):
             self.cur.execute((ROOT / "db" / f).read_text(encoding="utf-8"))
         self.cur.execute("SET search_path TO rera, public; SET rera.auto_score = 'off'")
 
