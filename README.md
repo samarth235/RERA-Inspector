@@ -1,10 +1,23 @@
 # RERA Inspector
 
-A database system for real estate project risk assessment, built for the RVCE DBMS Experiential Learning project (2026-27).
+A database system that checks Karnataka real-estate projects before a buyer invests, built for the RVCE DBMS
+Experiential Learning project (2026-27).
 
-PostgreSQL stores verified project records and computes an explainable 0-100 **project health score** using SQL rules. An AI layer reads project documents and complaint text, but its output goes through validation and human review before anything reaches the verified tables. The AI also writes plain-language explanations of the score. It never sets the score.
+All data is **real**, scraped from the Karnataka RERA portal: 9,136 registered projects, 5,717 builders,
+6,941 complaints and 6,074 quarterly progress reports. PostgreSQL stores the verified facts and computes an
+explainable 0-100 **health score** with SQL rules; every rule that fires leaves a red flag with its figures.
+Machine learning adds a separate **distress estimate** and anomaly checks as evidence, and Gemini explains the
+result in plain words. Neither the ML nor the AI ever sets the score.
 
-> All promoters, projects, registration numbers and complaints in the sample data are **fictional**.
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | components, data flow, why PostgreSQL and MongoDB each hold what they hold |
+| [docs/er-diagram.md](docs/er-diagram.md) | ER diagrams generated from the live schema, normalisation, constraints, triggers, views |
+| [docs/data.md](docs/data.md) | portal sources, loading, provenance, data-quality problems and how they were handled |
+| [docs/scoring-and-ml.md](docs/scoring-and-ml.md) | health score rules, the three ML jobs and their evaluation, rule-vs-ML disagreement, AI guards |
+| [docs/viva.md](docs/viva.md) | 10-minute demo script and expected questions with answers |
 
 ## Stack
 
@@ -75,67 +88,41 @@ scripts/setup_db.sh      docker compose up + scrape + load + ML
 docker-compose.yml       PostgreSQL 16 + MongoDB 7
 backend/main.py          REST API + serves the frontend
 backend/pipeline.py      AI run -> validate -> stage -> review -> promote
-backend/ai.py            Claude API calls (structured JSON output) + offline fallback
+backend/ai.py            Gemini (Vertex AI) calls with structured JSON output, Mongo cache, offline fallback
 backend/showcase.py      read-only queries for the SQL Explorer page
 frontend/                React app (src/pages: search, project dossier, builders, compare, watchlist,
                          review queue, SQL Explorer, scoring method)
 tests/test_api.py        API smoke test
-samples/                 example documents to upload in the AI Workbench
+samples/                 example documents for POST /api/documents
+docs/                    architecture, ER diagram, data, scoring and ML, viva guide
+scripts/gen_er_diagram.py  regenerates docs/er-diagram.md from the live schema
 ```
-
-## How the ER diagrams map to tables
-
-| ER element | Table |
-|---|---|
-| LOCATION, PROMOTER, PROJECT, APPROVAL_TYPE, BORROWING, LITIGATION | same names |
-| PROMOTER.phone_no (multivalued) | `promoter_phone` |
-| PROMOTER.address (composite) | `street`, `city`, `pincode` columns |
-| develops, hosts (N:1) | FKs `project.promoter_id`, `project.location_id` |
-| co-promotes | `project_copromoter` |
-| funds via (1:1) | `escrow_account.project_id UNIQUE` |
-| REG_EXTENSION (weak) | `reg_extension`, PK (project_id, new_valid_upto) |
-| requires (M:N with attributes) | `project_approval` |
-| QUARTERLY_UPDATE (weak), is_late (derived) | `quarterly_update`, generated column `is_late` |
-| INVENTORY_SNAPSHOT, FINANCIAL_PROGRESS (weak) | composite FK to `quarterly_update` |
-| measures (M:N) | `work_progress` |
-| SCORE_MODEL, SCORE_WEIGHT (weak) | `score_model`, `score_weight` |
-| HEALTH_SCORE, risk_band (derived) | `health_score`, generated column `risk_band` |
-| RED_FLAG (weak) | `red_flag`, PK (score_id, flag_type) |
-| COMPLAINT, COMPLAINT_CATEGORY, APP_USER, watches | `complaint`, `complaint_category`, `app_user`, `watchlist` |
-| Notifications | `notification` |
-| AI layer | `source_document`, `ai_processing_run`, `extraction_staging`, `ai_summary` |
 
 ## DBMS features used
 
-- **Constraints:** primary keys, composite keys, foreign keys with `ON DELETE` rules, `CHECK`, `UNIQUE`, a partial unique index (only one active score model)
-- **Generated columns:** `quarterly_update.is_late`, `health_score.risk_band`
-- **Stored functions:** `compute_health_score(project_id, as_of)` rebuilds a score from the evidence known on any date. That is how score history is produced. `recompute_all_scores()` rescores every project.
-- **Triggers:**
-  - A new registration extension updates the project's validity date.
-  - Complaint status changes stamp `resolved_on`.
-  - A new quarterly report, complaint or approval change automatically rescores the project.
-  - A score change of 5 or more points notifies everyone watching the project.
-- **Views:** `v_project_overview`, `v_latest_score` (`DISTINCT ON`), `v_score_history` (`LAG`, moving average), `v_builder_track_record` (CTE, `RANK`, `NTILE`), `v_sales_velocity`, `v_state_ranking` (`DENSE_RANK`, `PERCENT_RANK`), `v_review_queue`
-- **Indexes** on foreign keys and frequent filters, including a partial index on pending reviews
-- **Transactions:** each API request runs in one transaction. Promoting AI output is all-or-nothing.
-
-The **SQL Explorer** page runs fixed read-only queries that demonstrate joins, `HAVING`, window functions, correlated subqueries, `NOT EXISTS`, `LATERAL` and `UNION ALL`.
+- **Schema:** 33 tables in 3NF, 44 foreign keys, 85 CHECK constraints, a `data_origin` DOMAIN, partial unique
+  indexes (one active score model; one active ML model per task). See [docs/er-diagram.md](docs/er-diagram.md).
+- **Generated columns:** `quarterly_update.is_late`, `health_score.risk_band`.
+- **Stored functions:** `compute_health_score(project_id, as_of)` scores from the evidence known on any date;
+  `recompute_all_scores()`; helpers `clamp100`, `inr_text`.
+- **Triggers (11):** extension pushes the validity date; complaint status stamps `resolved_on`; new QPR, complaint
+  or approval rescores the project; a 5-point score change notifies watchers; reviewer decisions are timestamped.
+- **Views:** `v_project_overview`, `v_latest_score` (`DISTINCT ON`), `v_score_history` (`LAG`, moving average),
+  `v_builder_track_record` (CTE, `RANK`, `NTILE`), `v_district_ranking` (`DENSE_RANK`, `PERCENT_RANK`),
+  `v_sales_velocity`, `v_ml_risk`, `v_rule_vs_ml`, `v_review_queue`.
+- **Transactions:** the ETL load is one transaction with a savepoint per project; each API request is one
+  transaction; promoting reviewed AI values is all-or-nothing.
+- **SQL Explorer** page: fixed read-only queries showing joins, `HAVING`, window functions, a recursive CTE,
+  correlated subqueries, `NOT EXISTS`, `LATERAL`, `UNION ALL`.
+- **MongoDB:** raw pages, the full parsed portal record, ETL rejects, AI cache, model artifacts, and an activity log
+  read with an aggregation pipeline.
 
 ## Health score
 
-Each component is scored 0-100 by rules in `db/02_logic.sql`. The components are then combined using the weights of the active `score_model`.
-
-| Component | Rule | Weight in v1.0 |
-|---|---|---|
-| Approval | Share of mandatory approvals granted and still valid | 20% |
-| Delay | 100 − 1.5 × (expected % − reported %); −10 per extension; −5 per late QPR in the last 4; −25 if the promised date has passed | 30% |
-| Sales | (booked + sold) ÷ sanctioned units, measured against max(30%, 90% × time elapsed) | 15% |
-| Complaint | 100 − 4 × (unresolved severity weight + 0.3 × resolved weight) per 100 units | 20% |
-| Builder | Promoter's other projects' average score (70 if none) + post-RERA experience (max 10) − 10 per pending case − 20 if escrow is non-compliant | 15% |
-
-Risk band: **Low** ≥ 75, **Moderate** ≥ 50, **High** < 50.
-
-Every rule that fires also writes a `red_flag` row, so each score can be audited. Examples: `PENDING_APPROVAL`, `CONSTRUCTION_DELAY`, `LOW_SALES`, `UNRESOLVED_COMPLAINTS`, `ESCROW_NON_COMPLIANT`, `EXCESS_WITHDRAWAL`.
+Five components scored 0-100 by rules in `db/02_logic.sql`, combined with the weights of the active
+`score_model` (v1.0: approvals 20%, delay 30%, sales 15%, complaints 20%, builder record 15%).
+Low risk ≥ 75, Moderate ≥ 50, High < 50; a withdrawn or revoked registration caps the score at 40.
+Full rules and red-flag counts: [docs/scoring-and-ml.md](docs/scoring-and-ml.md).
 
 ## ML layer (`python -m ml`)
 
@@ -164,9 +151,11 @@ rule score and the model disagree.
 
 ## AI workflow
 
-1. **Upload** a registration certificate, QPR or approval letter (`samples/` has examples). For each field the AI returns a value, a confidence and the exact quote that supports it.
+1. **Upload** a registration certificate, QPR or approval letter with `POST /api/documents` (try it at
+   http://localhost:8000/docs; `samples/` has examples). For each field the AI returns a value, a confidence and the exact quote that supports it.
 2. **Validate:** the backend checks date formats, PIN codes and allowed values, and compares each value with the existing verified record. A low-confidence or contradictory value gets a note.
-3. **Review:** in the AI Workbench, a reviewer approves, corrects or rejects each value.
+3. **Review:** a reviewer approves, corrects or rejects each value (`POST /api/review/{id}`; complaint
+   categories also in the app's Review queue page).
 4. **Promote:** approved values are written to the verified tables in one transaction. This can update an existing project or create a new one. The project is then rescored.
 5. **Audit:** every AI call is logged in `ai_processing_run` with the task, model name and version, timestamps, status and raw JSON output.
 
@@ -192,5 +181,10 @@ labelled `rule-based-fallback`.
 ## Limitations
 
 - Scanned PDFs need OCR first. The upload rejects PDFs that contain no text.
-- The sample data is synthetic. Rule thresholds would need calibration against real RERA data.
+- Rule weights (v1.0) are set by hand; calibrating them against observed outcomes is the next step.
+- The ML label is broad (withdrawn, 12+ months late, or any complaint), so the model leans risky; its High band is
+  set strictly at 0.85. On the 2021+ temporal test it is level with a logistic baseline.
+- About 5,900 completed and lapsed projects have only their registration entry, not full portal details.
+- The portal does not publish litigation case lists, builder phone numbers or lenders, so those tables stay empty
+  (litigation Yes/No from progress reports is stored and scored).
 - The system flags issues to investigate. It does not guarantee a project is safe and does not replace official verification or professional advice.
