@@ -3,7 +3,8 @@
 -- Normalised to 3NF. Mirrors ER diagrams 1-3 plus the AI/audit layer.
 -- Loaded from the Karnataka RERA portal by etl/ (python -m etl).
 -- data_origin: 'scraped' = copied from the portal, 'derived' = computed from scraped
--- values (rule noted in a comment), 'synthetic' = generated, never about a real entity.
+-- values (rule noted in a comment), 'synthetic' = generated, never about a real entity,
+-- 'user' = submitted by a user of this application (e.g. a complaint filed here).
 -- =====================================================================
 
 SET client_min_messages = warning;
@@ -16,7 +17,7 @@ SET search_path TO rera, public;
 -- ---------------------------------------------------------------------
 
 CREATE DOMAIN data_origin AS VARCHAR(10) DEFAULT 'scraped'
-    CHECK (VALUE IN ('scraped','derived','synthetic'));
+    CHECK (VALUE IN ('scraped','derived','synthetic','user'));
 
 -- taluk-level location (the portal's finest consistent granularity)
 CREATE TABLE location (
@@ -57,7 +58,7 @@ CREATE TABLE promoter_phone (
 CREATE TABLE project (
     project_id           SERIAL PRIMARY KEY,
     rera_reg_no          VARCHAR(60)  NOT NULL UNIQUE,
-    application_no       VARCHAR(60)  NOT NULL UNIQUE,
+    application_no       VARCHAR(60)  UNIQUE,               -- NULL for projects added from an uploaded document
     portal_id            INT          UNIQUE,              -- portal's internal id (details page)
     name                 VARCHAR(250) NOT NULL,
     project_type         VARCHAR(20)  NOT NULL

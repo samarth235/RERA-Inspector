@@ -124,7 +124,7 @@ EXTRACT_SCHEMA = _obj({
         "rera_reg_no", "name", "project_type", "start_date", "promised_completion",
         "reg_valid_upto", "total_units", "status")}),
     "promoter": _obj({k: _FIELD for k in ("name", "cin_llpin")}),
-    "location": _obj({k: _FIELD for k in ("state", "district", "locality", "pincode")}),
+    "location": _obj({k: _FIELD for k in ("state", "district", "taluk", "pincode")}),
     "approvals": _arr(_obj({"approval_type": _S, "status": _S, "granted_on": _S, "valid_until": _S,
                             "confidence": _N, "snippet": _S})),
     "quarterly_update": _obj({k: _FIELD for k in ("quarter_end", "overall_pct_done")}),
@@ -306,7 +306,7 @@ def _fallback_extract(text: str) -> dict:
         "location": {
             "state": _field((state.group(1), state.group(0)) if state else None, 0.6),
             "district": _field(_find(text, ["District"]), 0.6),
-            "locality": _field(_find(text, ["Locality", "Village", "Taluk", "Location"]), 0.5),
+            "taluk": _field(_find(text, ["Taluk", "Taluka", "Tehsil"]), 0.5),
             "pincode": _field((pin.group(1), text[max(0, pin.start() - 20):pin.end()].strip()) if pin else None, 0.6),
         },
         "approvals": approvals,

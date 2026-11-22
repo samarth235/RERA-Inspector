@@ -1,11 +1,15 @@
 """RERA Inspector - FastAPI backend.
 
 Run:  uvicorn backend.main:app --reload
+
+PostgreSQL holds the verified, scored data; MongoDB holds the raw portal record per project,
+the AI response cache, model artifacts and the activity log (views / searches).
 """
 from __future__ import annotations
 
 import hashlib
 import io
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -14,7 +18,8 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 import psycopg2  # noqa: E402
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile  # noqa: E402
-from fastapi.responses import FileResponse  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
@@ -22,13 +27,15 @@ from . import ai, pipeline  # noqa: E402
 from .db import cursor, fetch_all, fetch_one  # noqa: E402
 from .showcase import QUERIES  # noqa: E402
 
-app = FastAPI(title="RERA Inspector API", version="1.0")
-FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
+app = FastAPI(title="RERA Inspector API", version="2.0")
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173"], allow_methods=["*"],
+                   allow_headers=["*"])   # Vite dev server
+ROOT = Path(__file__).resolve().parent.parent
+FRONTEND = ROOT / "frontend" / "dist" if (ROOT / "frontend" / "dist").exists() else ROOT / "frontend"
 
 
 @app.exception_handler(psycopg2.Error)
 async def pg_error(_req, exc: psycopg2.Error):
-    from fastapi.responses import JSONResponse
     msg = (exc.pgerror or str(exc)).strip().splitlines()[0]
     return JSONResponse(status_code=400, content={"detail": f"Database rejected the change: {msg}"})
 
@@ -40,40 +47,92 @@ def _404(row, what="Resource"):
 
 
 # ---------------------------------------------------------------------------
+# MongoDB: raw portal records + activity log (non-critical: the API works without it)
+# ---------------------------------------------------------------------------
+def _mongo():
+    from scraper.krera import db
+    return db()
+
+
+def log_activity(kind: str, **doc):
+    try:
+        _mongo()["activity"].insert_one({"type": kind, "at": datetime.now(timezone.utc), **doc})
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Dashboard
 # ---------------------------------------------------------------------------
 @app.get("/api/stats")
 def stats():
     return {
-        "totals": fetch_one("""SELECT (SELECT COUNT(*) FROM project) AS projects,
-                                      (SELECT COUNT(*) FROM promoter) AS promoters,
-                                      (SELECT COUNT(*) FROM complaint WHERE status IN ('Open','Hearing')) AS open_complaints,
-                                      (SELECT COUNT(*) FROM extraction_staging WHERE review_status='pending') AS pending_reviews,
-                                      (SELECT ROUND(AVG(total_score),1) FROM v_latest_score) AS avg_score"""),
+        "totals": fetch_one("""
+            SELECT (SELECT COUNT(*) FROM project)                                    AS projects,
+                   (SELECT COUNT(*) FROM project WHERE detail_level = 'full')        AS scored_projects,
+                   (SELECT COUNT(*) FROM promoter)                                   AS promoters,
+                   (SELECT COUNT(*) FROM complaint)                                  AS complaints,
+                   (SELECT COUNT(*) FROM complaint WHERE status IN ('Open','Hearing')) AS open_complaints,
+                   (SELECT COUNT(*) FROM extraction_staging WHERE review_status='pending') AS pending_reviews,
+                   (SELECT ROUND(AVG(total_score),1) FROM v_latest_score)            AS avg_score"""),
         "bands": fetch_all("SELECT risk_band, COUNT(*) AS n FROM v_latest_score GROUP BY 1"),
+        "ml_bands": fetch_all("SELECT ml_band, COUNT(*) AS n FROM v_ml_risk GROUP BY 1"),
+        "status": fetch_all("SELECT status, COUNT(*) AS n FROM project GROUP BY 1 ORDER BY 2 DESC"),
         "top_flags": fetch_all("""SELECT flag_type, COUNT(*) AS n FROM red_flag rf
-                                  JOIN v_latest_score ls USING (score_id) GROUP BY 1 ORDER BY 2 DESC LIMIT 8"""),
-        "by_state": fetch_all("""SELECT state, COUNT(*) AS projects, ROUND(AVG(total_score),1) AS avg_score
-                                 FROM v_project_overview GROUP BY 1 ORDER BY 1"""),
+                                  JOIN v_latest_score ls USING (score_id) GROUP BY 1 ORDER BY 2 DESC LIMIT 10"""),
+        "by_district": fetch_all("""SELECT district, COUNT(*) AS projects, COUNT(total_score) AS scored,
+                                           ROUND(AVG(total_score),1) AS avg_score
+                                    FROM v_project_overview GROUP BY 1 ORDER BY 2 DESC LIMIT 12"""),
+        "complaint_categories": fetch_all("""SELECT COALESCE(cc.name, 'Unclassified') AS category, COUNT(*) AS n
+                                             FROM complaint c LEFT JOIN complaint_category cc USING (category_id)
+                                             GROUP BY 1 ORDER BY 2 DESC"""),
         "ai_mode": "gemini" if ai.ai_enabled() else "offline",
         "ai_model": ai.engine_name(),
     }
 
 
+@app.get("/api/districts")
+def districts():
+    return fetch_all("""SELECT l.district, COUNT(*) AS projects FROM project p JOIN location l USING (location_id)
+                        GROUP BY 1 ORDER BY 1""")
+
+
 # ---------------------------------------------------------------------------
 # Projects
 # ---------------------------------------------------------------------------
+PROJECT_SORTS = {
+    "score_desc": "o.total_score DESC NULLS LAST", "score_asc": "o.total_score ASC NULLS LAST",
+    "ml_desc": "r.probability DESC NULLS LAST", "ml_asc": "r.probability ASC NULLS LAST",
+    "name": "o.name", "completion": "o.promised_completion DESC",
+}
+
+
 @app.get("/api/projects")
-def projects(q: str = "", state: str = "", band: str = "", sort: str = "score_desc"):
-    order = {"score_desc": "total_score DESC NULLS LAST", "score_asc": "total_score ASC NULLS LAST",
-             "name": "name"}.get(sort, "total_score DESC")
-    return fetch_all(f"""SELECT * FROM v_project_overview
-                         WHERE (%(q)s = '' OR name ILIKE %(like)s OR promoter_name ILIKE %(like)s
-                                OR rera_reg_no ILIKE %(like)s OR locality ILIKE %(like)s)
-                           AND (%(state)s = '' OR state = %(state)s)
-                           AND (%(band)s = '' OR risk_band = %(band)s)
-                         ORDER BY {order}""",
-                     {"q": q, "like": f"%{q}%", "state": state, "band": band})
+def projects(q: str = "", district: str = "", status: str = "", band: str = "", ml_band: str = "",
+             scored: bool = False, sort: str = "score_desc",
+             limit: int = Query(25, ge=1, le=200), offset: int = Query(0, ge=0)):
+    order = PROJECT_SORTS.get(sort, PROJECT_SORTS["score_desc"])
+    rows = fetch_all(f"""
+        SELECT o.project_id, o.rera_reg_no, o.name, o.project_type, o.status, o.detail_level,
+               o.district, o.taluk, o.promoter_id, o.promoter_name, o.promised_completion, o.reg_valid_upto,
+               o.total_units, o.total_score, o.risk_band, o.flag_count, o.open_complaints, o.pct_done,
+               r.probability AS ml_probability, r.ml_band, COUNT(*) OVER () AS total
+        FROM v_project_overview o LEFT JOIN v_ml_risk r USING (project_id)
+        WHERE (%(q)s = '' OR o.name ILIKE %(like)s OR o.promoter_name ILIKE %(like)s
+               OR o.rera_reg_no ILIKE %(like)s OR o.taluk ILIKE %(like)s)
+          AND (%(district)s = '' OR o.district = %(district)s)
+          AND (%(status)s = '' OR o.status = %(status)s)
+          AND (%(band)s = '' OR o.risk_band = %(band)s)
+          AND (%(ml_band)s = '' OR r.ml_band = %(ml_band)s)
+          AND (NOT %(scored)s OR o.detail_level = 'full')
+        ORDER BY {order}, o.project_id
+        LIMIT %(limit)s OFFSET %(offset)s""",
+        {"q": q.strip(), "like": f"%{q.strip()}%", "district": district, "status": status, "band": band,
+         "ml_band": ml_band, "scored": scored, "limit": limit, "offset": offset})
+    if q.strip():
+        log_activity("search", q=q.strip()[:100], results=rows[0]["total"] if rows else 0)
+    return {"total": rows[0]["total"] if rows else 0, "rows": [{k: v for k, v in r.items() if k != "total"}
+                                                              for r in rows]}
 
 
 @app.get("/api/projects/{pid}")
@@ -88,71 +147,103 @@ def project_detail(pid: int):
             return cur.fetchall()
 
         ov = _404(one("SELECT * FROM v_project_overview WHERE project_id=%s"), "Project")
+        proj = one("""SELECT application_no, portal_id, status_reason, approved_on, completion_applied_on,
+                             est_cost, land_area_sqm, address, approving_authority, data_origin
+                      FROM project WHERE project_id=%s""")
         score = one("SELECT * FROM v_latest_score WHERE project_id=%s")
-        summary = one("""SELECT s.*, r.model_name, r.model_version FROM ai_summary s
-                         JOIN ai_processing_run r USING (run_id)
-                         WHERE s.project_id=%s ORDER BY s.created_on DESC LIMIT 1""")
-        return {
-            "overview": ov,
-            "promoter": one("SELECT * FROM promoter WHERE promoter_id=%s", ov["promoter_id"]),
-            "phones": [r["phone_no"] for r in many("SELECT phone_no FROM promoter_phone WHERE promoter_id=%s", ov["promoter_id"])],
-            "copromoters": many("""SELECT pr.promoter_id, pr.name, cp.share_pct FROM project_copromoter cp
-                                   JOIN promoter pr USING (promoter_id) WHERE cp.project_id=%s"""),
-            "escrow": one("SELECT * FROM escrow_account WHERE project_id=%s"),
+        ml = one("SELECT probability, ml_band, version, outcome_known, actual_label FROM v_ml_risk WHERE project_id=%s")
+        result = {
+            "overview": {**ov, **proj},
+            "promoter": one("""SELECT promoter_id, name, entity_type, pan, cin_llpin, street, city, pincode,
+                                      exp_years_post_rera FROM promoter WHERE promoter_id=%s""", ov["promoter_id"]),
+            "escrow": one("SELECT bank_name, branch, ifsc, is_compliant FROM escrow_account WHERE project_id=%s"),
             "score": score,
             "flags": many("""SELECT * FROM red_flag WHERE score_id=%s ORDER BY
                              CASE severity WHEN 'Critical' THEN 1 WHEN 'High' THEN 2 WHEN 'Medium' THEN 3 ELSE 4 END""",
                           score["score_id"]) if score else [],
             "weights": many("""SELECT sw.component, sw.weight, sm.version FROM score_weight sw
-                               JOIN health_score hs ON hs.model_id = sw.model_id
                                JOIN score_model sm ON sm.model_id = sw.model_id
-                               WHERE hs.score_id=%s""", score["score_id"]) if score else [],
-            "approvals": many("""SELECT at.name, at.issuing_authority, at.is_mandatory, pa.status,
-                                        pa.applied_on, pa.granted_on, pa.valid_until
-                                 FROM approval_type at LEFT JOIN project_approval pa
-                                   ON pa.type_id = at.type_id AND pa.project_id = %s
-                                 ORDER BY at.is_mandatory DESC, at.type_id"""),
-            "extensions": many("SELECT * FROM reg_extension WHERE project_id=%s ORDER BY granted_on"),
-            "litigation": many("""SELECT * FROM litigation WHERE project_id=%s
-                                  OR promoter_id=(SELECT promoter_id FROM project WHERE project_id=%s)
-                                  ORDER BY filed_on DESC""", pid, pid),
-            "borrowings": many("SELECT * FROM borrowing WHERE project_id=%s"),
-            "qpr": many("SELECT * FROM quarterly_update WHERE project_id=%s ORDER BY quarter_end"),
+                               WHERE sw.model_id=%s""", score["model_id"]) if score else [],
+            "ml": ml and {
+                **ml,
+                "factors": many("""SELECT c.feature, c.feature_value, c.delta FROM ml_contribution c
+                                   JOIN ml_prediction p USING (prediction_id)
+                                   JOIN ml_model m ON m.model_id = p.model_id AND m.is_active AND m.task='distress'
+                                   WHERE p.project_id=%s ORDER BY abs(c.delta) DESC"""),
+                "anomaly": one("""SELECT a.quarter_end, a.anomaly_score, a.is_anomaly, a.reason FROM ml_anomaly a
+                                  JOIN ml_model m ON m.model_id = a.model_id AND m.is_active
+                                  WHERE a.project_id=%s"""),
+            },
+            "approvals": many("""SELECT at.name, pa.status, pa.applied_on, pa.granted_on, pa.data_origin
+                                 FROM project_approval pa JOIN approval_type at USING (type_id)
+                                 WHERE pa.project_id=%s ORDER BY pa.status, at.name"""),
+            "extensions": many("SELECT * FROM reg_extension WHERE project_id=%s ORDER BY new_valid_upto"),
+            "qpr": many("""SELECT q.quarter_end, q.due_date, q.filed_on, q.is_late, q.overall_pct_done,
+                                  q.litigation_disclosed, f.est_total_cost, f.cost_incurred, f.amount_collected,
+                                  f.amount_withdrawn, f.amount_borrowed
+                           FROM quarterly_update q LEFT JOIN financial_progress f USING (project_id, quarter_end)
+                           WHERE q.project_id=%s ORDER BY q.quarter_end"""),
             "sales": many("SELECT * FROM v_sales_velocity WHERE project_id=%s ORDER BY quarter_end"),
             "inventory": many("""SELECT * FROM inventory_snapshot WHERE project_id=%s AND quarter_end =
                                  (SELECT MAX(quarter_end) FROM inventory_snapshot WHERE project_id=%s)""", pid, pid),
-            "finance": one("""SELECT * FROM financial_progress WHERE project_id=%s
-                              ORDER BY quarter_end DESC LIMIT 1"""),
-            "work": many("""SELECT wi.name, wi.category, wp.pct_done FROM work_progress wp JOIN work_item wi USING (item_id)
+            "work": many("""SELECT wi.name, wi.category, wp.pct_done, wp.expected_completion, wp.actual_completion
+                            FROM work_progress wp JOIN work_item wi USING (item_id)
                             WHERE wp.project_id=%s AND wp.quarter_end =
                               (SELECT MAX(quarter_end) FROM work_progress WHERE project_id=%s)
-                            ORDER BY wi.item_id""", pid, pid),
-            "complaints": many("""SELECT c.*, cc.name AS category, cc.severity_weight FROM complaint c
-                                  LEFT JOIN complaint_category cc USING (category_id)
+                            ORDER BY wi.category, wi.name""", pid, pid),
+            "complaints": many("""SELECT c.complaint_id, c.complaint_no, c.filed_on, c.status, c.portal_status,
+                                         c.description, c.relief_sought, c.outcome, c.resolved_on,
+                                         c.match_confidence, c.data_origin, cc.name AS category, cc.severity_weight
+                                  FROM complaint c LEFT JOIN complaint_category cc USING (category_id)
                                   WHERE c.project_id=%s ORDER BY c.filed_on DESC"""),
-            "rank": one("SELECT * FROM v_state_ranking WHERE project_id=%s"),
-            "summary": summary,
+            "rank": one("SELECT * FROM v_district_ranking WHERE project_id=%s"),
+            "history": many("""SELECT computed_on, total_score, risk_band FROM v_score_history
+                               WHERE project_id=%s ORDER BY computed_on"""),
+            "summary": one("""SELECT s.summary_text, s.created_on, r.model_name FROM ai_summary s
+                              JOIN ai_processing_run r USING (run_id)
+                              WHERE s.project_id=%s ORDER BY s.created_on DESC LIMIT 1"""),
             "documents": many("SELECT doc_id, filename, doc_type, uploaded_on FROM source_document WHERE project_id=%s"),
         }
+    log_activity("view", project_id=pid)
+    return result
 
 
-@app.get("/api/projects/{pid}/history")
-def project_history(pid: int):
-    return fetch_all("SELECT * FROM v_score_history WHERE project_id=%s ORDER BY computed_on", (pid,))
+@app.get("/api/projects/{pid}/portal-record")
+def portal_record(pid: int):
+    """The full parsed portal record from MongoDB (towers, professionals, documents ... everything
+    that is not normalised into PostgreSQL)."""
+    reg = _404(fetch_one("SELECT rera_reg_no FROM project WHERE project_id=%s", (pid,)), "Project")["rera_reg_no"]
+    doc = _404(_mongo()["projects"].find_one({"_id": reg}), "Portal record")
+    return doc
 
 
 @app.post("/api/projects/{pid}/score")
 def rescore(pid: int):
-    _404(fetch_one("SELECT 1 FROM project WHERE project_id=%s", (pid,)), "Project")
+    p = _404(fetch_one("SELECT detail_level FROM project WHERE project_id=%s", (pid,)), "Project")
+    if p["detail_level"] != "full":
+        raise HTTPException(409, "only projects with full portal details are scored")
     sid = fetch_one("SELECT compute_health_score(%s) AS score_id", (pid,))["score_id"]
     return fetch_one("SELECT * FROM health_score WHERE score_id=%s", (sid,))
 
 
 @app.post("/api/projects/{pid}/summary")
 def ai_summary(pid: int):
-    _404(fetch_one("SELECT 1 FROM v_latest_score WHERE project_id=%s", (pid,)), "Scored project")
+    _404(fetch_one("SELECT 1 FROM project WHERE project_id=%s", (pid,)), "Project")
     try:
         return pipeline.summarise(pid)
+    except ai.AIError as e:
+        raise HTTPException(502, str(e))
+
+
+class AskIn(BaseModel):
+    question: str = Field(min_length=3, max_length=500)
+
+
+@app.post("/api/projects/{pid}/ask")
+def ask(pid: int, a: AskIn):
+    _404(fetch_one("SELECT 1 FROM project WHERE project_id=%s", (pid,)), "Project")
+    try:
+        return pipeline.ask(pid, a.question)
     except ai.AIError as e:
         raise HTTPException(502, str(e))
 
@@ -162,28 +253,42 @@ def compare(ids: str = Query(..., description="comma separated project ids")):
     id_list = [int(x) for x in ids.split(",") if x.strip().isdigit()][:4]
     if len(id_list) < 2:
         raise HTTPException(400, "choose at least two projects")
-    rows = fetch_all("""SELECT o.*, ls.approval_score, ls.delay_score, ls.sales_score, ls.complaint_score, ls.builder_score,
-                               sv.pct_taken, fp.est_total_cost, fp.cost_incurred,
+    rows = fetch_all("""SELECT o.*, ls.approval_score, ls.delay_score, ls.sales_score, ls.complaint_score,
+                               ls.builder_score, r.probability AS ml_probability, r.ml_band,
+                               sv.pct_taken, fp.est_total_cost, fp.cost_incurred, fp.amount_collected,
+                               fp.amount_withdrawn,
                                (SELECT COUNT(*) FROM reg_extension e WHERE e.project_id = o.project_id) AS extensions,
+                               (SELECT COUNT(*) FROM complaint c WHERE c.project_id = o.project_id) AS complaints,
                                (SELECT string_agg(flag_type, ', ') FROM red_flag rf WHERE rf.score_id = o.score_id) AS flags
                         FROM v_project_overview o
-                        JOIN v_latest_score ls USING (project_id)
+                        LEFT JOIN v_latest_score ls USING (project_id)
+                        LEFT JOIN v_ml_risk r USING (project_id)
                         LEFT JOIN LATERAL (SELECT pct_taken FROM v_sales_velocity v WHERE v.project_id = o.project_id
                                            ORDER BY quarter_end DESC LIMIT 1) sv ON TRUE
                         LEFT JOIN LATERAL (SELECT * FROM financial_progress f WHERE f.project_id = o.project_id
                                            ORDER BY quarter_end DESC LIMIT 1) fp ON TRUE
                         WHERE o.project_id = ANY(%s)""", (id_list,))
-    history = fetch_all("""SELECT project_id, computed_on, total_score FROM v_score_history
-                           WHERE project_id = ANY(%s) ORDER BY computed_on""", (id_list,))
-    return {"projects": rows, "history": history}
+    return {"projects": rows}
 
 
 # ---------------------------------------------------------------------------
 # Builders
 # ---------------------------------------------------------------------------
+BUILDER_SORTS = {"projects": "total_projects DESC", "complaints": "total_complaints DESC",
+                 "score": "avg_health_score DESC NULLS LAST", "troubled": "troubled_projects DESC",
+                 "name": "name"}
+
+
 @app.get("/api/builders")
-def builders():
-    return fetch_all("SELECT * FROM v_builder_track_record ORDER BY score_rank")
+def builders(q: str = "", sort: str = "projects", limit: int = Query(25, ge=1, le=200),
+             offset: int = Query(0, ge=0)):
+    order = BUILDER_SORTS.get(sort, BUILDER_SORTS["projects"])
+    rows = fetch_all(f"""SELECT *, COUNT(*) OVER () AS total FROM v_builder_track_record
+                         WHERE %(q)s = '' OR name ILIKE %(like)s
+                         ORDER BY {order}, promoter_id LIMIT %(limit)s OFFSET %(offset)s""",
+                     {"q": q.strip(), "like": f"%{q.strip()}%", "limit": limit, "offset": offset})
+    return {"total": rows[0]["total"] if rows else 0, "rows": [{k: v for k, v in r.items() if k != "total"}
+                                                              for r in rows]}
 
 
 @app.get("/api/builders/{bid}")
@@ -191,18 +296,24 @@ def builder_detail(bid: int):
     rec = _404(fetch_one("SELECT * FROM v_builder_track_record WHERE promoter_id=%s", (bid,)), "Promoter")
     return {
         "record": rec,
-        "promoter": fetch_one("SELECT * FROM promoter WHERE promoter_id=%s", (bid,)),
-        "projects": fetch_all("SELECT * FROM v_project_overview WHERE promoter_id=%s ORDER BY start_date", (bid,)),
-        "litigation": fetch_all("SELECT * FROM litigation WHERE promoter_id=%s ORDER BY filed_on DESC", (bid,)),
-        "history": fetch_all("""SELECT date_trunc('quarter', computed_on)::date AS quarter,
-                                       ROUND(AVG(total_score), 2) AS avg_score
-                                FROM health_score hs JOIN project p USING (project_id)
-                                WHERE p.promoter_id=%s GROUP BY 1 ORDER BY 1""", (bid,)),
+        "promoter": fetch_one("""SELECT promoter_id, name, entity_type, pan, cin_llpin, street, city, pincode,
+                                        exp_years_post_rera FROM promoter WHERE promoter_id=%s""", (bid,)),
+        "projects": fetch_all("""SELECT o.project_id, o.name, o.status, o.detail_level, o.district, o.taluk,
+                                        o.promised_completion, o.total_score, o.risk_band, o.open_complaints,
+                                        r.probability AS ml_probability, r.ml_band
+                                 FROM v_project_overview o LEFT JOIN v_ml_risk r USING (project_id)
+                                 WHERE o.promoter_id=%s ORDER BY o.promised_completion DESC""", (bid,)),
+        "complaints_by_category": fetch_all("""
+            SELECT COALESCE(cc.name,'Unclassified') AS category, COUNT(*) AS n,
+                   COUNT(*) FILTER (WHERE c.status IN ('Open','Hearing')) AS open
+            FROM complaint c LEFT JOIN complaint_category cc USING (category_id)
+            LEFT JOIN project p USING (project_id)
+            WHERE COALESCE(c.promoter_id, p.promoter_id) = %s GROUP BY 1 ORDER BY 2 DESC""", (bid,)),
     }
 
 
 # ---------------------------------------------------------------------------
-# Scoring models
+# Scoring models + ML
 # ---------------------------------------------------------------------------
 @app.get("/api/score-models")
 def score_models():
@@ -222,13 +333,24 @@ def activate_model(mid: int):
         return {"rescored_projects": cur.fetchone()["n"]}
 
 
+@app.get("/api/ml/models")
+def ml_models():
+    return fetch_all("SELECT * FROM ml_model ORDER BY task, trained_on DESC")
+
+
+@app.get("/api/ml/disagreements")
+def ml_disagreements(limit: int = Query(50, ge=1, le=500)):
+    return fetch_all("""SELECT * FROM v_rule_vs_ml WHERE disagrees
+                        ORDER BY abs(total_score / 100 - (1 - probability)) DESC LIMIT %s""", (limit,))
+
+
 # ---------------------------------------------------------------------------
-# Complaints
+# Complaints (users can file one: data_origin = 'user')
 # ---------------------------------------------------------------------------
 class ComplaintIn(BaseModel):
     project_id: int
     description: str = Field(min_length=20, max_length=5000)
-    relief_sought: str | None = None
+    relief_sought: str | None = Field(None, max_length=1000)
 
 
 @app.get("/api/complaint-categories")
@@ -238,11 +360,15 @@ def categories():
 
 @app.post("/api/complaints")
 def new_complaint(c: ComplaintIn):
-    row = fetch_one("""INSERT INTO complaint (complaint_no, project_id, description, relief_sought, filed_on)
-                       SELECT 'CMP/APP/' || to_char(CURRENT_DATE,'YYYY') || '/' ||
-                              lpad((COALESCE(MAX(complaint_id),0)+1)::text, 5, '0'),
-                              %s, %s, %s, CURRENT_DATE FROM complaint
-                       RETURNING complaint_id, complaint_no""", (c.project_id, c.description, c.relief_sought))
+    _404(fetch_one("SELECT 1 FROM project WHERE project_id=%s", (c.project_id,)), "Project")
+    row = fetch_one("""INSERT INTO complaint (complaint_no, project_id, promoter_id, description, relief_sought,
+                                              filed_on, data_origin)
+                       SELECT 'APP/' || to_char(CURRENT_DATE,'YYYY') || '/' ||
+                              lpad((COALESCE(MAX(complaint_id),0)+1)::text, 6, '0'),
+                              %s, (SELECT promoter_id FROM project WHERE project_id=%s), %s, %s, CURRENT_DATE, 'user'
+                       FROM complaint
+                       RETURNING complaint_id, complaint_no""",
+                    (c.project_id, c.project_id, c.description, c.relief_sought))
     try:
         cls = pipeline.classify(row["complaint_id"])
     except ai.AIError as e:
@@ -314,19 +440,20 @@ def documents():
 
 
 @app.get("/api/review")
-def review_queue(status: str = "open"):
-    """status=open: runs that still have pending rows or approved rows not yet promoted."""
-    return fetch_all("""SELECT q.*, p.name AS project_name, c.complaint_no, c.description AS complaint_text
+def review_queue(status: str = "pending", task: str = "", limit: int = Query(100, ge=1, le=500)):
+    """Staged AI values. status: pending | approved | rejected | auto_approved | all."""
+    return fetch_all("""SELECT q.staging_id, q.run_id, q.task, q.target_entity, q.target_id, q.field_name,
+                               q.extracted_value, q.confidence, q.source_snippet, q.validation_note,
+                               q.review_status, q.promoted_on, q.model_name, q.filename, q.complaint_id,
+                               q.project_id, p.name AS project_name, c.complaint_no,
+                               COALESCE(NULLIF(c.relief_sought,''), c.description) AS complaint_text
                         FROM v_review_queue q
                         LEFT JOIN project p ON p.project_id = q.project_id
                         LEFT JOIN complaint c ON c.complaint_id = q.complaint_id
-                        WHERE (%s = 'all' OR q.review_status = %s
-                               OR (%s = 'open' AND q.run_id IN (
-                                     SELECT run_id FROM extraction_staging
-                                     WHERE review_status = 'pending'
-                                        OR (review_status = 'approved' AND promoted_on IS NULL))
-                                   AND q.promoted_on IS NULL))
-                        ORDER BY q.run_id DESC, q.staging_id""", (status, status, status))
+                        WHERE (%(s)s = 'all' OR q.review_status = %(s)s)
+                          AND (%(t)s = '' OR q.task = %(t)s)
+                        ORDER BY q.confidence, q.staging_id LIMIT %(l)s""",
+                     {"s": status, "t": task, "l": limit})
 
 
 class ReviewIn(BaseModel):
@@ -337,18 +464,28 @@ class ReviewIn(BaseModel):
 
 @app.post("/api/review/{sid}")
 def review(sid: int, r: ReviewIn):
+    """Approve (optionally correcting) or reject one staged value. An approved complaint
+    category is promoted straight away; document fields are promoted per run."""
     if r.action not in ("approve", "reject"):
         raise HTTPException(400, "action must be approve or reject")
     row = _404(fetch_one("SELECT * FROM extraction_staging WHERE staging_id=%s", (sid,)), "Staging row")
     if row["promoted_on"]:
         raise HTTPException(409, "already promoted to verified data")
-    value = row["extracted_value"]
-    note = row["validation_note"]
+    value, note = row["extracted_value"], row["validation_note"]
     if r.value is not None and r.value != value:
         value, note = r.value, f"corrected by reviewer (AI said '{row['extracted_value']}')"
-    return fetch_one("""UPDATE extraction_staging SET review_status=%s, extracted_value=%s,
-                        validation_note=%s, reviewed_by=%s WHERE staging_id=%s RETURNING *""",
-                     ("approved" if r.action == "approve" else "rejected", value, note, r.reviewer_id, sid))
+    with cursor() as cur:
+        cur.execute("""UPDATE extraction_staging SET review_status=%s, extracted_value=%s,
+                       validation_note=%s, reviewed_by=%s WHERE staging_id=%s RETURNING *""",
+                    ("approved" if r.action == "approve" else "rejected", value, note, r.reviewer_id, sid))
+        out = cur.fetchone()
+        if r.action == "approve" and row["target_entity"] == "complaint" and row["field_name"] == "category":
+            cur.execute("""UPDATE complaint SET category_id = (SELECT category_id FROM complaint_category
+                           WHERE name=%s) WHERE complaint_id=%s""", (value, row["target_id"]))
+            cur.execute("UPDATE extraction_staging SET promoted_on=now() WHERE staging_id=%s RETURNING promoted_on",
+                        (sid,))
+            out["promoted_on"] = cur.fetchone()["promoted_on"]
+    return out
 
 
 @app.post("/api/review/runs/{run_id}/approve-confident")
@@ -369,7 +506,7 @@ def promote(run_id: int, reviewer_id: int = 3):
 
 
 @app.get("/api/ai/runs")
-def ai_runs():
+def ai_runs(limit: int = Query(100, ge=1, le=500)):
     return fetch_all("""SELECT r.run_id, r.task, r.model_name, r.model_version, r.status, r.started_at,
                                r.finished_at, r.error_message, r.doc_id, r.complaint_id, r.project_id,
                                p.name AS project_name,
@@ -377,11 +514,11 @@ def ai_runs():
                                (SELECT COUNT(*) FROM extraction_staging s WHERE s.run_id = r.run_id
                                   AND s.review_status='pending') AS pending
                         FROM ai_processing_run r LEFT JOIN project p USING (project_id)
-                        ORDER BY r.run_id DESC LIMIT 100""")
+                        ORDER BY r.run_id DESC LIMIT %s""", (limit,))
 
 
 # ---------------------------------------------------------------------------
-# Watchlist + notifications (demo user 1)
+# Watchlist + notifications (demo users)
 # ---------------------------------------------------------------------------
 @app.get("/api/users")
 def users():
@@ -390,7 +527,9 @@ def users():
 
 @app.get("/api/users/{uid}/watchlist")
 def watchlist(uid: int):
-    return fetch_all("""SELECT o.*, w.added_on FROM watchlist w JOIN v_project_overview o USING (project_id)
+    return fetch_all("""SELECT o.*, r.probability AS ml_probability, r.ml_band, w.added_on
+                        FROM watchlist w JOIN v_project_overview o USING (project_id)
+                        LEFT JOIN v_ml_risk r USING (project_id)
                         WHERE w.user_id=%s ORDER BY w.added_on DESC""", (uid,))
 
 
@@ -418,6 +557,32 @@ def mark_read(uid: int):
 
 
 # ---------------------------------------------------------------------------
+# Activity (MongoDB aggregation pipelines)
+# ---------------------------------------------------------------------------
+@app.get("/api/activity/trending")
+def trending(days: int = Query(7, ge=1, le=90), limit: int = Query(10, ge=1, le=50)):
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    try:
+        act = _mongo()["activity"]
+        views = list(act.aggregate([
+            {"$match": {"type": "view", "at": {"$gte": since}}},
+            {"$group": {"_id": "$project_id", "views": {"$sum": 1}, "last": {"$max": "$at"}}},
+            {"$sort": {"views": -1, "last": -1}}, {"$limit": limit}]))
+        searches = list(act.aggregate([
+            {"$match": {"type": "search", "at": {"$gte": since}}},
+            {"$group": {"_id": {"$toLower": "$q"}, "n": {"$sum": 1}}},
+            {"$sort": {"n": -1}}, {"$limit": limit}]))
+    except Exception:
+        return {"projects": [], "searches": [], "note": "activity log unavailable (MongoDB down)"}
+    names = {r["project_id"]: r for r in fetch_all(
+        """SELECT o.project_id, o.name, o.risk_band, r.ml_band FROM v_project_overview o
+           LEFT JOIN v_ml_risk r USING (project_id) WHERE o.project_id = ANY(%s)""",
+        ([v["_id"] for v in views],))}
+    return {"projects": [{**names[v["_id"]], "views": v["views"]} for v in views if v["_id"] in names],
+            "searches": [{"q": s["_id"], "n": s["n"]} for s in searches]}
+
+
+# ---------------------------------------------------------------------------
 # SQL showcase (fixed, read-only queries demonstrating DBMS features)
 # ---------------------------------------------------------------------------
 @app.get("/api/sql")
@@ -431,17 +596,23 @@ def sql_run(key: str):
     with cursor() as cur:
         cur.execute("SET TRANSACTION READ ONLY")
         cur.execute(qd["sql"])
-        rows = cur.fetchall()
+        rows = cur.fetchmany(500)
         cols = [d.name for d in cur.description]
     return {"columns": cols, "rows": rows}
 
 
 # ---------------------------------------------------------------------------
-# Frontend
+# Frontend (built React app in frontend/dist, served as a single-page app)
 # ---------------------------------------------------------------------------
-app.mount("/static", StaticFiles(directory=FRONTEND), name="static")
+if (FRONTEND / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=FRONTEND / "assets"), name="assets")
 
 
-@app.get("/")
-def index():
+@app.get("/{path:path}", include_in_schema=False)
+def spa(path: str):
+    if path.startswith("api/"):
+        raise HTTPException(404, "Not found")
+    f = (FRONTEND / path).resolve()
+    if path and f.is_file() and FRONTEND.resolve() in f.parents:      # no path traversal
+        return FileResponse(f)
     return FileResponse(FRONTEND / "index.html")

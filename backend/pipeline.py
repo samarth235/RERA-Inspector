@@ -15,7 +15,7 @@ PROJECT_COLUMNS = {"rera_reg_no", "name", "project_type", "start_date", "promise
 DATE_FIELDS = {"start_date", "promised_completion", "reg_valid_upto", "quarter_end", "granted_on", "valid_until"}
 ENUMS = {
     "project_type": {"Residential", "Commercial", "Mixed", "Plotted"},
-    "status": {"Ongoing", "Completed", "Lapsed", "Revoked", "Stalled"},
+    "status": {"Ongoing", "Completed", "Lapsed", "Revoked", "Stalled", "Withdrawn", "Transferred"},
 }
 
 
@@ -387,29 +387,32 @@ def promote_run(run_id: int, reviewer_id: int | None) -> dict:
 
 
 def _create_project(cur, pf: dict, prf: dict, lf: dict) -> int:
-    need = {"project": ["rera_reg_no", "name", "project_type", "start_date", "promised_completion", "total_units"],
-            "promoter": ["name"], "location": ["state", "district", "locality", "pincode"]}
+    need = {"project": ["rera_reg_no", "name", "project_type", "start_date", "promised_completion"],
+            "promoter": ["name"], "location": ["district"]}
     have = {"project": pf, "promoter": prf, "location": lf}
     missing = [f"{e}.{f}" for e, fs in need.items() for f in fs if not have[e].get(f)]
     if missing:
         raise PromotionError("cannot create a new project; approve these fields first: " + ", ".join(missing))
-    cur.execute("SELECT promoter_id FROM promoter WHERE lower(name)=lower(%s) OR cin_llpin=%s",
-                (prf["name"], prf.get("cin_llpin")))
+    from etl.load import name_key            # same normalisation the scraper ETL uses
+    key = name_key(prf["name"])
+    cur.execute("SELECT promoter_id FROM promoter WHERE name_key=%s OR (cin_llpin IS NOT NULL AND cin_llpin=%s) LIMIT 1",
+                (key, prf.get("cin_llpin")))
     pr = cur.fetchone()
     if pr:
         promoter_id = pr["promoter_id"]
     else:
-        cur.execute("INSERT INTO promoter (name, entity_type, cin_llpin) VALUES (%s,'Company',%s) RETURNING promoter_id",
-                    (prf["name"], prf.get("cin_llpin")))
+        cur.execute("INSERT INTO promoter (name, cin_llpin, name_key) VALUES (%s,%s,%s) RETURNING promoter_id",
+                    (prf["name"], prf.get("cin_llpin"), key))
         promoter_id = cur.fetchone()["promoter_id"]
-    cur.execute("""INSERT INTO location (state, district, locality, pincode) VALUES (%s,%s,%s,%s)
-                   ON CONFLICT (state, district, locality, pincode) DO UPDATE SET state=EXCLUDED.state
-                   RETURNING location_id""", (lf["state"], lf["district"], lf["locality"], lf["pincode"]))
+    cur.execute("""INSERT INTO location (state, district, taluk) VALUES (COALESCE(%s,'Karnataka'), %s, %s)
+                   ON CONFLICT (state, district, taluk) DO UPDATE SET state=EXCLUDED.state
+                   RETURNING location_id""", (lf.get("state"), lf["district"], (lf.get("taluk") or "Unknown").title()))
     location_id = cur.fetchone()["location_id"]
+    # reviewed values from an uploaded document: data_origin 'user'; no portal details, so not rule-scored
     cur.execute("""INSERT INTO project (rera_reg_no, name, project_type, status, start_date, promised_completion,
-                                        reg_valid_upto, total_units, location_id, promoter_id)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING project_id""",
+                                        reg_valid_upto, total_units, pincode, data_origin, location_id, promoter_id)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'user',%s,%s) RETURNING project_id""",
                 (pf["rera_reg_no"], pf["name"], pf["project_type"], pf.get("status") or "Ongoing",
                  pf["start_date"], pf["promised_completion"], pf.get("reg_valid_upto") or pf["promised_completion"],
-                 pf["total_units"], location_id, promoter_id))
+                 pf.get("total_units") or None, lf.get("pincode") or None, location_id, promoter_id))
     return cur.fetchone()["project_id"]

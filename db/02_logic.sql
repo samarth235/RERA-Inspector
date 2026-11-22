@@ -557,16 +557,22 @@ SELECT q.*,
 FROM q;
 
 -- Project rank within its state (window function)
-CREATE OR REPLACE VIEW v_state_ranking AS
-SELECT o.project_id, o.name, o.state, o.total_score,
-       DENSE_RANK() OVER (PARTITION BY o.state ORDER BY o.total_score DESC NULLS LAST) AS rank_in_state,
+-- Project rank within its district, among scored projects (window functions)
+CREATE OR REPLACE VIEW v_district_ranking AS
+SELECT o.project_id, o.name, o.district, o.total_score,
+       DENSE_RANK() OVER (PARTITION BY o.district ORDER BY o.total_score DESC)        AS rank_in_district,
+       COUNT(*)     OVER (PARTITION BY o.district)                                    AS scored_in_district,
        ROUND(PERCENT_RANK() OVER (ORDER BY o.total_score)::NUMERIC * 100, 1)         AS percentile_overall
-FROM v_project_overview o;
+FROM v_project_overview o
+WHERE o.total_score IS NOT NULL;
 
 -- AI review queue
 CREATE OR REPLACE VIEW v_review_queue AS
 SELECT s.*, r.task, r.model_name, r.model_version, r.started_at,
-       r.doc_id, d.filename, d.doc_type, r.complaint_id, COALESCE(r.project_id, d.project_id) AS project_id
+       r.doc_id, d.filename, d.doc_type,
+       CASE WHEN s.target_entity = 'complaint' THEN COALESCE(s.target_id, r.complaint_id) END AS complaint_id,
+       COALESCE(r.project_id, d.project_id, c.project_id) AS project_id
 FROM extraction_staging s
 JOIN ai_processing_run r ON r.run_id = s.run_id
-LEFT JOIN source_document d ON d.doc_id = r.doc_id;
+LEFT JOIN source_document d ON d.doc_id = r.doc_id
+LEFT JOIN complaint c ON s.target_entity = 'complaint' AND c.complaint_id = COALESCE(s.target_id, r.complaint_id);
