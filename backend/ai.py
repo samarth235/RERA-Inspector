@@ -159,8 +159,9 @@ Rules:
 - Use only the facts in the provided JSON. Do not add outside knowledge about the builder or project.
 - The health score comes from fixed SQL rules; explain it, never change or re-score it. If there is no score,
   say the full portal details for this project are not loaded and rely on the other facts.
-- The ML probability is a statistical estimate from similar past projects, not a finding about this project.
-  Present it that way, with its top factors, and never as a prediction that the project will fail.
+- ml.probability_of_trouble is the share of similar past projects that ran into trouble (withdrawn, over a year
+  late, or complained about); higher is worse. It is NOT a chance of completion or success. Present it as a
+  statistical estimate from similar projects, with its top factors, never as a prediction about this project.
 - Each key risk must reference one of the provided red_flags flag_type values.
 - Separate facts from interpretation. Do not give investment advice or say whether to buy.
 - Amounts are in Indian rupees; write large amounts in crore (1 crore = 10,000,000).
@@ -396,9 +397,9 @@ def _fallback_summary(ctx: dict) -> dict:
         comp = {}
         head = (f"{p['name']} by {p['promoter_name']} has no rule-based score yet because its full portal "
                 f"details are not loaded. ")
-    if ml.get("probability") is not None:
+    if ml.get("probability_of_trouble") is not None:
         head += (f"The statistical model puts the chance of distress for projects like this at "
-                 f"{round(float(ml['probability']) * 100)}% ({ml['ml_band']}). ")
+                 f"{round(float(ml['probability_of_trouble']) * 100)}% ({ml['ml_band']}). ")
     head += (f"Latest reported construction progress is {ctx['latest_qpr']['overall_pct_done']}%. "
              if ctx.get("latest_qpr") else "No quarterly progress report is on record. ")
     return {

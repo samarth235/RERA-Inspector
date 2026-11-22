@@ -267,6 +267,10 @@ def build_context(project_id: int) -> dict:
                            JOIN ml_model m ON m.model_id = p.model_id AND m.is_active AND m.task = 'distress'
                            WHERE p.project_id=%s ORDER BY abs(c.delta) DESC""", (project_id,))
             ml["top_factors"] = cur.fetchall()
+            # unambiguous for the explainer: a bare "probability" was once read as a chance of *completion*
+            ml["probability_of_trouble"] = ml.pop("probability")
+            ml["meaning"] = ("share of similar past projects (same profile at registration) that ended up withdrawn, "
+                             "more than 12 months late, or complained about; higher is worse")
             cur.execute("""SELECT a.quarter_end, a.reason FROM ml_anomaly a
                            JOIN ml_model m ON m.model_id = a.model_id AND m.is_active
                            WHERE a.project_id=%s AND a.is_anomaly""", (project_id,))

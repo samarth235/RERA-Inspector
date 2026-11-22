@@ -18,6 +18,8 @@ result in plain words. Neither the ML nor the AI ever sets the score.
 | [docs/data.md](docs/data.md) | portal sources, loading, provenance, data-quality problems and how they were handled |
 | [docs/scoring-and-ml.md](docs/scoring-and-ml.md) | health score rules, the three ML jobs and their evaluation, rule-vs-ML disagreement, AI guards |
 | [docs/viva.md](docs/viva.md) | 10-minute demo script and expected questions with answers |
+| [docs/screenshots.md](docs/screenshots.md) | 21 screenshots of the main pages, each explained |
+| [docs/report-overview.md](docs/report-overview.md) | abstract, objectives, requirements, testing, results, conclusion, references, and a map of the report |
 
 ## Stack
 
