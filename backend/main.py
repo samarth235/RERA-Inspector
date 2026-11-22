@@ -104,7 +104,22 @@ PROJECT_SORTS = {
     "score_desc": "o.total_score DESC NULLS LAST", "score_asc": "o.total_score ASC NULLS LAST",
     "ml_desc": "r.probability DESC NULLS LAST", "ml_asc": "r.probability ASC NULLS LAST",
     "name": "o.name", "completion": "o.promised_completion DESC",
+    "newest": "o.approved_on DESC NULLS LAST", "oldest": "o.approved_on ASC NULLS LAST",
 }
+
+# shared WHERE for the project list and its per-status counts (status itself excluded from counts)
+PROJECT_FILTER = """
+          (%(q)s = '' OR o.name ILIKE %(like)s OR o.promoter_name ILIKE %(like)s
+               OR o.rera_reg_no ILIKE %(like)s OR o.taluk ILIKE %(like)s)
+          AND (%(district)s = '' OR o.district = %(district)s)
+          AND (%(band)s = '' OR o.risk_band = %(band)s)
+          AND (%(ml_band)s = '' OR r.ml_band = %(ml_band)s)
+          AND (NOT %(scored)s OR o.detail_level = 'full')"""
+
+
+def _filters(q, district, band, ml_band, scored, status=""):
+    return {"q": q.strip(), "like": f"%{q.strip()}%", "district": district, "band": band, "ml_band": ml_band,
+            "scored": scored, "statuses": [s for s in status.split(",") if s]}
 
 
 @app.get("/api/projects")
@@ -115,24 +130,26 @@ def projects(q: str = "", district: str = "", status: str = "", band: str = "", 
     rows = fetch_all(f"""
         SELECT o.project_id, o.rera_reg_no, o.name, o.project_type, o.status, o.detail_level,
                o.district, o.taluk, o.promoter_id, o.promoter_name, o.promised_completion, o.reg_valid_upto,
-               o.total_units, o.total_score, o.risk_band, o.flag_count, o.open_complaints, o.pct_done,
+               o.total_units, o.total_score, o.risk_band, o.flag_count, o.open_complaints, o.pct_done, o.approved_on,
                r.probability AS ml_probability, r.ml_band, COUNT(*) OVER () AS total
         FROM v_project_overview o LEFT JOIN v_ml_risk r USING (project_id)
-        WHERE (%(q)s = '' OR o.name ILIKE %(like)s OR o.promoter_name ILIKE %(like)s
-               OR o.rera_reg_no ILIKE %(like)s OR o.taluk ILIKE %(like)s)
-          AND (%(district)s = '' OR o.district = %(district)s)
-          AND (%(status)s = '' OR o.status = %(status)s)
-          AND (%(band)s = '' OR o.risk_band = %(band)s)
-          AND (%(ml_band)s = '' OR r.ml_band = %(ml_band)s)
-          AND (NOT %(scored)s OR o.detail_level = 'full')
+        WHERE {PROJECT_FILTER}
+          AND (cardinality(%(statuses)s::text[]) = 0 OR o.status = ANY(%(statuses)s::text[]))
         ORDER BY {order}, o.project_id
         LIMIT %(limit)s OFFSET %(offset)s""",
-        {"q": q.strip(), "like": f"%{q.strip()}%", "district": district, "status": status, "band": band,
-         "ml_band": ml_band, "scored": scored, "limit": limit, "offset": offset})
+        {**_filters(q, district, band, ml_band, scored, status), "limit": limit, "offset": offset})
     if q.strip():
         log_activity("search", q=q.strip()[:100], results=rows[0]["total"] if rows else 0)
     return {"total": rows[0]["total"] if rows else 0, "rows": [{k: v for k, v in r.items() if k != "total"}
                                                               for r in rows]}
+
+
+@app.get("/api/projects/status-counts")
+def project_status_counts(q: str = "", district: str = "", band: str = "", ml_band: str = "", scored: bool = False):
+    """Project count per status under the same filters as /api/projects (drives the status tabs)."""
+    return fetch_all(f"""SELECT o.status, COUNT(*) AS n, COUNT(o.total_score) AS scored
+                         FROM v_project_overview o LEFT JOIN v_ml_risk r USING (project_id)
+                         WHERE {PROJECT_FILTER} GROUP BY 1""", _filters(q, district, band, ml_band, scored))
 
 
 @app.get("/api/projects/{pid}")

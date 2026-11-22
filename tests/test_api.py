@@ -32,6 +32,13 @@ def main():
     found = ok(c.get("/api/projects", params={"q": page["rows"][0]["name"][:6]}))
     assert found["total"] >= 1
     assert ok(c.get("/api/projects", params={"ml_band": "High", "limit": 3}))["rows"]
+    counts = {r["status"]: r["n"] for r in ok(c.get("/api/projects/status-counts"))}
+    assert counts.get("Ongoing", 0) > 0
+    gone = ok(c.get("/api/projects", params={"status": "Withdrawn,Revoked", "sort": "newest", "limit": 50}))
+    assert gone["total"] == counts.get("Withdrawn", 0) + counts.get("Revoked", 0)
+    assert {r["status"] for r in gone["rows"]} <= {"Withdrawn", "Revoked"}
+    dates = [r["approved_on"] for r in gone["rows"] if r["approved_on"]]
+    assert dates == sorted(dates, reverse=True)
     district = ok(c.get("/api/projects", params={"district": "Mysore", "limit": 1}))
     assert district["total"] > 0 and district["rows"][0]["district"] == "Mysore"
 

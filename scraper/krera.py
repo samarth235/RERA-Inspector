@@ -136,7 +136,8 @@ def index_all(only: str | None = None, refresh: bool = False) -> None:
         print(f"{d:20s} {index_district(d, refresh):5d} projects")
 
 
-def fetch_details(district: str | None, limit: int, refresh: bool = False, statuses: list[str] | None = None) -> None:
+def fetch_details(district: str | None, limit: int, refresh: bool = False, statuses: list[str] | None = None,
+                  ids: list[str] | None = None) -> None:
     """Fetch the full details page for up to `limit` indexed projects.
 
     Non-'APPROVED' projects (withdrawn, revoked, lapsed...) go first so the ML model gets
@@ -144,6 +145,8 @@ def fetch_details(district: str | None, limit: int, refresh: bool = False, statu
     district None = whole state; statuses = status-word prefixes to keep (e.g. WITHDRAWN).
     """
     q: dict = {"internal_id": {"$ne": None}}
+    if ids is not None:
+        q["internal_id"] = {"$in": ids}
     if district:
         q["district"] = district
     if statuses:

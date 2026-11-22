@@ -506,7 +506,8 @@ SELECT p.project_id, p.rera_reg_no, p.name, p.project_type, p.status, p.detail_l
        (SELECT COUNT(*) FROM complaint c
          WHERE c.project_id = p.project_id AND c.status IN ('Open','Hearing'))       AS open_complaints,
        (SELECT q.overall_pct_done FROM quarterly_update q
-         WHERE q.project_id = p.project_id ORDER BY q.quarter_end DESC LIMIT 1)       AS pct_done
+         WHERE q.project_id = p.project_id ORDER BY q.quarter_end DESC LIMIT 1)       AS pct_done,
+       p.approved_on
 FROM project p
 JOIN location l  ON l.location_id  = p.location_id
 JOIN promoter pr ON pr.promoter_id = p.promoter_id
