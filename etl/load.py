@@ -157,7 +157,9 @@ class Loader:
     def read_inputs(self):
         self.index = [P.parse_index_row(r) for r in self.m.project_index.find()]
         docs = list(self.m.raw_pages.find({"kind": "details"}, {"key": 1, "html_gz": 1}))
-        with ProcessPoolExecutor() as ex:   # lxml parsing of ~1MB pages is the slow part
+        # lxml parsing of ~1MB pages is the slow part; ETL_WORKERS caps processes (RAM) on small machines
+        workers = int(os.environ["ETL_WORKERS"]) if os.getenv("ETL_WORKERS") else None
+        with ProcessPoolExecutor(max_workers=workers) as ex:
             parsed = ex.map(_parse_gz, [d["html_gz"] for d in docs], chunksize=8)
             self.details = {d["key"]: x for d, x in zip(docs, parsed) if x}
         completed = self._list("completed", "REGISTRATION NO")
@@ -345,7 +347,10 @@ class Loader:
         est = c.get("estimated") or det["project"].get("est_construction_cost")
         if est and qp["amount_withdrawn"] is not None:
             inc = c.get("incurred") or 0
-            self.cur.execute("""INSERT INTO financial_progress (project_id, quarter_end, est_total_cost, cost_incurred,
+            if inc < 0 or qp["amount_withdrawn"] < 0:     # portal data error: drop this row, keep the project
+                self.reject("qpr_finance", f"{project_id}:{qe}", "negative cost incurred or withdrawal", qp["cost"])
+            else:
+                self.cur.execute("""INSERT INTO financial_progress (project_id, quarter_end, est_total_cost, cost_incurred,
                                 amount_collected, amount_withdrawn, amount_borrowed, balance_to_complete)
                                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
                              (project_id, qe, est, inc, qp["advance_collected"], qp["amount_withdrawn"],

@@ -200,13 +200,29 @@ def classify_batch(texts: list[str], categories: list[dict]) -> AIResult:
                  "severity": {"type": "string", "enum": ["Low", "Medium", "High", "Critical"]},
                  "confidence": _N, "rationale": _S})
     cat_list = "\n".join(f"- {c['name']} (severity weight {c['severity_weight']})" for c in categories)
-    body = "\n".join(f"{i}. {t[:600]}" for i, t in enumerate(texts))
-    res = _gemini(CLASSIFY_SYSTEM, f"Categories:\n{cat_list}\n\nComplaints:\n{body}", _obj({"items": _arr(item)}))
-    by_idx = {it.get("index"): it for it in res.data.get("items", [])}
-    missing = [i for i in range(len(texts)) if i not in by_idx]
-    if missing:
-        raise AIError(f"Model skipped {len(missing)} of {len(texts)} complaints")
-    return AIResult({"items": [by_idx[i] for i in range(len(texts))]}, res.model_name, res.model_version)
+
+    # per-text cache: a text classified before is never sent again, however batches are regrouped
+    cache = _cache()
+    key = lambda t: hashlib.sha256(json.dumps([MODEL, CLASSIFY_SYSTEM, cat_list, t[:600]]).encode()).hexdigest()
+    found = {}
+    if cache is not None:
+        found = {d["_id"]: d["item"] for d in cache.find({"_id": {"$in": [f"cls:{key(t)}" for t in texts]}})}
+    todo = [t for t in texts if f"cls:{key(t)}" not in found]
+    version = "cache"
+    if todo:
+        body = "\n".join(f"{i}. {t[:600]}" for i, t in enumerate(todo))
+        res = _gemini(CLASSIFY_SYSTEM, f"Categories:\n{cat_list}\n\nComplaints:\n{body}", _obj({"items": _arr(item)}))
+        by_idx = {it.get("index"): it for it in res.data.get("items", [])}
+        missing = [i for i in range(len(todo)) if i not in by_idx]
+        if missing:
+            raise AIError(f"Model skipped {len(missing)} of {len(todo)} complaints")
+        version = res.model_version
+        for i, t in enumerate(todo):
+            found[f"cls:{key(t)}"] = by_idx[i]
+            if cache is not None:
+                cache.replace_one({"_id": f"cls:{key(t)}"}, {"_id": f"cls:{key(t)}", "item": by_idx[i],
+                                  "model": MODEL, "created": datetime.now()}, upsert=True)
+    return AIResult({"items": [found[f"cls:{key(t)}"] for t in texts]}, MODEL, version)
 
 
 def risk_summary(context: dict) -> AIResult:

@@ -49,7 +49,7 @@ All project data is real, from rera.karnataka.gov.in:
 | Source | What we keep |
 |---|---|
 | District search (all 31 districts) | every registered project: status, dates, original vs extended completion, extensions |
-| Project details page (~1,265 sampled) | promoter (PAN/CIN), cost, units, escrow bank, quarterly progress reports (QPRs), work items, NOCs, complaints |
+| Project details page (2,219: every withdrawn/revoked/transferred project, about half of all ongoing ones, and a random sample) | promoter (PAN/CIN), cost, units, escrow bank, quarterly progress reports (QPRs), work items, NOCs, complaints |
 | Completed-projects list | completion application date |
 | Lok Adalat orders | complaint relief sought and disposal |
 
@@ -149,14 +149,16 @@ health score: `compute_health_score()` turns its output into red flags, so it st
 | Distress model (evaluator) | supervised, HistGradientBoosting | Probability that a project ends up withdrawn/revoked, more than 12 months late, or complained about. Uses only facts known on its approval date. Per-project explanations by occlusion in `ml_contribution`. |
 | QPR anomalies (finder) | unsupervised, Isolation Forest | Flags the ~5% of quarterly reports with the most unusual money/progress ratios (e.g. withdrawn far more than buyers paid in, progress going backwards), with the reason in words. |
 
-Evaluation of the distress model (labels are real outcomes, 6,649 projects):
+Evaluation of the distress model (labels are real outcomes, 6,684 projects):
 
 | | AUC | Brier | Logistic baseline AUC |
 |---|---|---|---|
 | 5-fold cross-validation | 0.72 | 0.19 | 0.69 |
-| Temporal: train 2017-2020, test 2021+ | 0.67 | 0.26 | 0.65 |
+| Temporal: train 2017-2020, test 2021+ | 0.68 | 0.26 | 0.67 |
 
-Calibration is close (predicted 0.70 -> observed 0.70). The ML band is High at >= 0.85: 98% of projects
+On the temporal test the boosted model is only level with the logistic baseline, so most of its edge comes
+from cross-validation; we report both rather than pick one.
+Calibration is close (predicted 0.70 -> observed 0.70). The ML band is High at >= 0.85: 97.5% of projects
 above that line with a known outcome were in distress. `v_rule_vs_ml` lists projects where the
 rule score and the model disagree.
 
