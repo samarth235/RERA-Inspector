@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: rera_inspector
+      POSTGRES_USER: rera
+      POSTGRES_PASSWORD: rera
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # first start only: schema, logic, reference data (sample/real data is loaded separately)
+      - ./db/01_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./db/02_logic.sql:/docker-entrypoint-initdb.d/02_logic.sql:ro
+      - ./db/03_reference.sql:/docker-entrypoint-initdb.d/03_reference.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rera -d rera_inspector"]
+      interval: 5s
+      retries: 10
+
+  mongo:
+    image: mongo:7
+    ports: ["27017:27017"]
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  pgdata:
+  mongodata:

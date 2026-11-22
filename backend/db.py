@@ -9,7 +9,7 @@ import psycopg2
 import psycopg2.extras
 from psycopg2.pool import ThreadedConnectionPool
 
-DSN = os.getenv("DATABASE_URL", "dbname=rera_inspector")
+DSN = os.getenv("DATABASE_URL", "postgresql://rera:rera@localhost:5432/rera_inspector")
 
 _pool: ThreadedConnectionPool | None = None
 

@@ -17,29 +17,41 @@ PostgreSQL stores verified project records and computes an explainable 0-100 **p
 
 ## Setup
 
+Needs Docker and Python 3.10+.
+
 ```bash
-# 1. PostgreSQL (macOS / Homebrew)
-brew install postgresql@16
-brew services start postgresql@16
-export PATH="/opt/homebrew/opt/postgresql@16/bin:$PATH"
+# 1. Python environment
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt        # Windows: .venv\Scripts\pip
 
-# 2. Database: schema, functions, reference data, sample data, score history
-./scripts/setup_db.sh
+# 2. PostgreSQL 16 + MongoDB 7, scrape the Karnataka RERA portal, load and score
+./scripts/setup_db.sh                             # DETAIL_LIMIT=1000 by default
 
-# 3. Python environment
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-
-# 4. (Optional) enable Claude for the AI features
-cp .env.example .env      # then put your ANTHROPIC_API_KEY in .env
-
-# 5. Run
+# 3. Run
 .venv/bin/uvicorn backend.main:app --reload
 ```
 
-Open http://localhost:8000. Interactive API docs are at http://localhost:8000/docs.
+The scrape is polite (1.5 s between requests) and resumable: pages already stored in MongoDB are not
+fetched again. `python -m etl` alone rebuilds the `rera` schema from what is stored (about 4 minutes).
+Re-running it resets all PostgreSQL data.
 
-Re-running `./scripts/setup_db.sh` drops and rebuilds the `rera` schema. All your data is reset.
+## Data
+
+All project data is real, from rera.karnataka.gov.in:
+
+| Source | What we keep |
+|---|---|
+| District search (all 31 districts) | every registered project: status, dates, original vs extended completion, extensions |
+| Project details page (~1,265 sampled) | promoter (PAN/CIN), cost, units, escrow bank, quarterly progress reports (QPRs), work items, NOCs, complaints |
+| Completed-projects list | completion application date |
+| Lok Adalat orders | complaint relief sought and disposal |
+
+`data_origin` on project, extension, approval, borrowing and complaint rows says whether a value was
+`scraped` from the portal or `derived` from scraped values (the rule is commented in `db/01_schema.sql`).
+Nothing negative about a real builder or project is ever synthesised. Complainant names are not stored.
+Rows that break a constraint are not forced in; they go to MongoDB `etl_rejects` with the reason.
+
+Only projects with a full details page (`detail_level = 'full'`) get a rule-based health score.
 
 ## Project layout
 
@@ -47,9 +59,11 @@ Re-running `./scripts/setup_db.sh` drops and rebuilds the `rera` schema. All you
 db/01_schema.sql         tables, keys, constraints, indexes (3NF)
 db/02_logic.sql          compute_health_score(), triggers, views
 db/03_reference.sql      approval types, complaint categories, work items, score models, demo users
-db/04_sample_data.sql    generated fictional data (do not edit; run the generator)
-scripts/generate_sample_data.py
-scripts/setup_db.sh
+scraper/                 K-RERA portal scraper -> MongoDB rera_raw (raw_pages, project_index)
+etl/parse.py             portal HTML -> dicts (both portal page layouts)
+etl/load.py              dicts -> PostgreSQL (rera schema) + MongoDB projects / etl_rejects
+scripts/setup_db.sh      docker compose up + scrape + load
+docker-compose.yml       PostgreSQL 16 + MongoDB 7
 backend/main.py          REST API + serves the frontend
 backend/pipeline.py      AI run -> validate -> stage -> review -> promote
 backend/ai.py            Claude API calls (structured JSON output) + offline fallback

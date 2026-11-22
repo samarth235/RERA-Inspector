@@ -103,9 +103,10 @@ BEGIN
                       ORDER BY e.granted_on LIMIT 1), p.reg_valid_upto)
       INTO v_reg_valid;
 
-    v_completed := p.status = 'Completed' AND EXISTS (
-        SELECT 1 FROM quarterly_update
-         WHERE project_id = p_project_id AND overall_pct_done = 100 AND quarter_end <= p_as_of);
+    v_completed := (p.completion_applied_on IS NOT NULL AND p.completion_applied_on <= p_as_of)
+                   OR EXISTS (SELECT 1 FROM quarterly_update
+                               WHERE project_id = p_project_id AND overall_pct_done = 100
+                                 AND quarter_end <= p_as_of);
 
     -- ---------------- approvals ----------------
     SELECT COUNT(*),
@@ -118,12 +119,12 @@ BEGIN
                                   AND pa.granted_on <= p_as_of
                                   AND (pa.valid_until IS NULL OR pa.valid_until >= p_as_of)))
       INTO v_mand, v_granted, v_expired, v_pending_names
-      FROM approval_type at
-      LEFT JOIN project_approval pa
-             ON pa.type_id = at.type_id AND pa.project_id = p_project_id
-     WHERE at.is_mandatory;
+      FROM project_approval pa
+      JOIN approval_type at ON at.type_id = pa.type_id
+     WHERE pa.project_id = p_project_id AND at.is_mandatory;
 
-    v_approval := CASE WHEN v_mand = 0 THEN 100 ELSE 100.0 * v_granted / v_mand END;
+    -- no NOC disclosure on the portal -> neutral 70 (unknown, not proven bad)
+    v_approval := CASE WHEN v_mand = 0 THEN 70 ELSE 100.0 * v_granted / v_mand END;
 
     -- ---------------- delay ----------------
     SELECT * INTO q FROM quarterly_update
@@ -140,7 +141,7 @@ BEGIN
      WHERE late;
 
     IF q.project_id IS NULL THEN
-        v_delay := 50;              -- no disclosure at all is itself a risk
+        v_delay := 70;              -- progress unknown: neutral, flagged as low-severity below
     ELSE
         v_elapsed := LEAST(1, GREATEST(0,
                       (q.quarter_end - p.start_date)::NUMERIC
@@ -171,16 +172,17 @@ BEGIN
 
     -- ---------------- complaints ----------------
     -- a complaint was unresolved on p_as_of if filed by then and not closed by then
-    SELECT COUNT(*) FILTER (WHERE c.resolved_on IS NULL OR c.resolved_on > p_as_of),
+    SELECT COUNT(*) FILTER (WHERE c.status IN ('Open','Hearing') OR c.resolved_on > p_as_of),
            COALESCE(SUM(COALESCE(cc.severity_weight, 5))
-                    FILTER (WHERE c.resolved_on IS NULL OR c.resolved_on > p_as_of), 0),
+                    FILTER (WHERE c.status IN ('Open','Hearing') OR c.resolved_on > p_as_of), 0),
            COALESCE(SUM(COALESCE(cc.severity_weight, 5))
-                    FILTER (WHERE c.status = 'Resolved' AND c.resolved_on <= p_as_of), 0)
+                    FILTER (WHERE c.status = 'Resolved' AND COALESCE(c.resolved_on, p_as_of) <= p_as_of), 0)
       INTO v_unres_cnt, v_unres_w, v_res_w
       FROM complaint c LEFT JOIN complaint_category cc USING (category_id)
      WHERE c.project_id = p_project_id AND c.filed_on <= p_as_of;
 
-    v_complaint := clamp100(100 - 4 * (v_unres_w + 0.3 * v_res_w) * 100.0 / p.total_units);
+    -- per 100 units; unknown unit count is treated as 100 units
+    v_complaint := clamp100(100 - 4 * (v_unres_w + 0.3 * v_res_w) * 100.0 / COALESCE(p.total_units, 100));
 
     -- ---------------- builder track record ----------------
     SELECT AVG(ls.total_score) INTO v_peer_avg
@@ -194,6 +196,9 @@ BEGIN
      WHERE filed_on <= p_as_of
        AND status IN ('Pending','Stayed')
        AND (project_id = p_project_id OR promoter_id = p.promoter_id);
+    IF COALESCE(q.litigation_disclosed, FALSE) THEN
+        v_lit_count := v_lit_count + 1;
+    END IF;
 
     SELECT is_compliant INTO v_escrow_ok FROM escrow_account WHERE project_id = p_project_id;
     SELECT exp_years_post_rera INTO v_exp_post FROM promoter WHERE promoter_id = p.promoter_id;
@@ -214,6 +219,12 @@ BEGIN
       INTO v_total
       FROM score_weight sw WHERE sw.model_id = v_model_id;
 
+    -- a registration withdrawn or revoked by the authority overrides the components:
+    -- the project is High risk whatever its other numbers say
+    IF p.status IN ('Withdrawn','Revoked') THEN
+        v_total := LEAST(v_total, 40);
+    END IF;
+
     INSERT INTO health_score (project_id, model_id, computed_on, approval_score, delay_score, sales_score,
                               complaint_score, builder_score, total_score)
     VALUES (p_project_id, v_model_id, v_stamp, clamp100(v_approval), v_delay, v_sales,
@@ -233,9 +244,15 @@ BEGIN
             format('%s approval(s) have lapsed past their validity date', v_expired));
     END IF;
 
+    IF p.status IN ('Withdrawn','Revoked') THEN
+        INSERT INTO red_flag VALUES (v_score_id, 'REGISTRATION_' || upper(p.status), 'Critical',
+            format('Registration %s by the authority%s', lower(p.status),
+                   COALESCE(': ' || left(p.status_reason, 200), '')));
+    END IF;
+
     IF q.project_id IS NULL THEN
-        INSERT INTO red_flag VALUES (v_score_id, 'NO_QPR_FILED', 'High',
-            'No quarterly progress report has been filed for this project');
+        INSERT INTO red_flag VALUES (v_score_id, 'NO_QPR_ON_PORTAL', 'Low',
+            'No quarterly progress report is published on the portal for this project');
     ELSIF v_gap > 15 THEN
         INSERT INTO red_flag VALUES (v_score_id, 'CONSTRUCTION_DELAY',
             CASE WHEN v_gap > 30 THEN 'High' ELSE 'Medium' END,
@@ -293,7 +310,7 @@ BEGIN
 
     SELECT * INTO f FROM financial_progress
      WHERE project_id = p_project_id AND quarter_end = q.quarter_end;
-    SELECT COALESCE(SUM(outstanding_amount), 0) INTO v_outstanding
+    SELECT GREATEST(COALESCE(SUM(outstanding_amount), 0), COALESCE(f.amount_borrowed, 0)) INTO v_outstanding
       FROM borrowing WHERE project_id = p_project_id;
 
     IF f.project_id IS NOT NULL THEN
@@ -302,10 +319,10 @@ BEGIN
                 format('Outstanding loans ₹%s exceed 40%% of estimated cost ₹%s',
                        v_outstanding, f.est_total_cost));
         END IF;
-        IF f.balance_to_complete > f.receivables * 1.5 THEN
-            INSERT INTO red_flag VALUES (v_score_id, 'FUNDING_GAP', 'Medium',
-                format('Balance to complete ₹%s exceeds receivables ₹%s',
-                       f.balance_to_complete, f.receivables));
+        IF f.amount_collected > 0 AND f.amount_withdrawn > f.amount_collected * 1.10 THEN
+            INSERT INTO red_flag VALUES (v_score_id, 'WITHDRAWN_EXCEEDS_COLLECTED', 'Medium',
+                format('Withdrawn ₹%s from the project account vs ₹%s collected from buyers',
+                       f.amount_withdrawn, f.amount_collected));
         END IF;
         IF f.amount_withdrawn > f.cost_incurred * 1.05 THEN
             INSERT INTO red_flag VALUES (v_score_id, 'EXCESS_WITHDRAWAL', 'High',
@@ -323,7 +340,7 @@ CREATE OR REPLACE FUNCTION recompute_all_scores() RETURNS INT
 LANGUAGE plpgsql AS $$
 DECLARE r RECORD; n INT := 0;
 BEGIN
-    FOR r IN SELECT project_id FROM project ORDER BY project_id LOOP
+    FOR r IN SELECT project_id FROM project WHERE detail_level = 'full' ORDER BY project_id LOOP
         PERFORM compute_health_score(r.project_id);
         n := n + 1;
     END LOOP;
@@ -355,15 +372,18 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER reg_extension_fill  BEFORE INSERT ON reg_extension
+CREATE OR REPLACE TRIGGER reg_extension_fill  BEFORE INSERT ON reg_extension
     FOR EACH ROW EXECUTE FUNCTION trg_reg_extension_before();
-CREATE TRIGGER reg_extension_apply AFTER INSERT ON reg_extension
+CREATE OR REPLACE TRIGGER reg_extension_apply AFTER INSERT ON reg_extension
     FOR EACH ROW EXECUTE FUNCTION trg_reg_extension_after();
 
 -- 2. Complaint lifecycle: stamp / clear resolved_on automatically
 CREATE OR REPLACE FUNCTION trg_complaint_status() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN
+    IF TG_OP = 'INSERT' THEN
+        RETURN NEW;
+    END IF;
     IF NEW.status IN ('Resolved','Dismissed','Withdrawn') AND NEW.resolved_on IS NULL THEN
         NEW.resolved_on := CURRENT_DATE;
     ELSIF NEW.status IN ('Open','Hearing') THEN
@@ -373,7 +393,7 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER complaint_status_stamp BEFORE INSERT OR UPDATE OF status ON complaint
+CREATE OR REPLACE TRIGGER complaint_status_stamp BEFORE INSERT OR UPDATE OF status ON complaint
     FOR EACH ROW EXECUTE FUNCTION trg_complaint_status();
 
 -- 3. Auto re-score when new evidence arrives.
@@ -388,11 +408,11 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER rescore_on_qpr AFTER INSERT ON quarterly_update
+CREATE OR REPLACE TRIGGER rescore_on_qpr AFTER INSERT ON quarterly_update
     FOR EACH ROW EXECUTE FUNCTION trg_auto_rescore();
-CREATE TRIGGER rescore_on_complaint AFTER INSERT OR UPDATE OF status, category_id ON complaint
+CREATE OR REPLACE TRIGGER rescore_on_complaint AFTER INSERT OR UPDATE OF status, category_id ON complaint
     FOR EACH ROW EXECUTE FUNCTION trg_auto_rescore();
-CREATE TRIGGER rescore_on_approval AFTER INSERT OR UPDATE ON project_approval
+CREATE OR REPLACE TRIGGER rescore_on_approval AFTER INSERT OR UPDATE ON project_approval
     FOR EACH ROW EXECUTE FUNCTION trg_auto_rescore();
 
 -- 4. Notify watchers when a project's score moves >= 5 points or changes band
@@ -418,7 +438,7 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER health_score_notify AFTER INSERT ON health_score
+CREATE OR REPLACE TRIGGER health_score_notify AFTER INSERT ON health_score
     FOR EACH ROW EXECUTE FUNCTION trg_notify_watchers();
 
 -- 5. Staging review: stamp the review time
@@ -432,7 +452,7 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER staging_review_stamp BEFORE UPDATE ON extraction_staging
+CREATE OR REPLACE TRIGGER staging_review_stamp BEFORE UPDATE ON extraction_staging
     FOR EACH ROW EXECUTE FUNCTION trg_staging_review();
 
 -- ---------------------------------------------------------------------
@@ -441,9 +461,9 @@ CREATE TRIGGER staging_review_stamp BEFORE UPDATE ON extraction_staging
 
 -- Project dashboard row
 CREATE OR REPLACE VIEW v_project_overview AS
-SELECT p.project_id, p.rera_reg_no, p.name, p.project_type, p.status,
+SELECT p.project_id, p.rera_reg_no, p.name, p.project_type, p.status, p.detail_level,
        p.start_date, p.promised_completion, p.reg_valid_upto, p.total_units,
-       l.state, l.district, l.locality, l.pincode,
+       l.state, l.district, l.taluk, l.locality, p.pincode,
        pr.promoter_id, pr.name AS promoter_name,
        ls.score_id, ls.total_score, ls.risk_band, ls.computed_on,
        (SELECT COUNT(*) FROM red_flag rf WHERE rf.score_id = ls.score_id)            AS flag_count,
@@ -479,7 +499,7 @@ agg AS (
     SELECT pr.promoter_id, pr.name, pr.entity_type, pr.exp_years_total, pr.exp_years_post_rera,
            COUNT(pp.project_id)                                              AS total_projects,
            COUNT(*) FILTER (WHERE pp.status = 'Completed')                   AS completed_projects,
-           COUNT(*) FILTER (WHERE pp.status IN ('Lapsed','Revoked','Stalled')) AS troubled_projects,
+           COUNT(*) FILTER (WHERE pp.status IN ('Lapsed','Revoked','Stalled','Withdrawn')) AS troubled_projects,
            COUNT(*) FILTER (WHERE pp.status <> 'Completed'
                             AND pp.promised_completion < CURRENT_DATE)       AS overdue_projects,
            ROUND(AVG(pp.total_score), 2)                                     AS avg_health_score,

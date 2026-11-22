@@ -1,6 +1,9 @@
 -- =====================================================================
 -- RERA Inspector : relational schema (PostgreSQL 15+)
 -- Normalised to 3NF. Mirrors ER diagrams 1-3 plus the AI/audit layer.
+-- Loaded from the Karnataka RERA portal by etl/ (python -m etl).
+-- data_origin: 'scraped' = copied from the portal, 'derived' = computed from scraped
+-- values (rule noted in a comment), 'synthetic' = generated, never about a real entity.
 -- =====================================================================
 
 SET client_min_messages = warning;
@@ -12,25 +15,33 @@ SET search_path TO rera, public;
 -- ER DIAGRAM 1 : Registration and compliance
 -- ---------------------------------------------------------------------
 
+CREATE DOMAIN data_origin AS VARCHAR(10) DEFAULT 'scraped'
+    CHECK (VALUE IN ('scraped','derived','synthetic'));
+
+-- taluk-level location (the portal's finest consistent granularity)
 CREATE TABLE location (
     location_id   SERIAL PRIMARY KEY,
-    state         VARCHAR(60)  NOT NULL,
+    state         VARCHAR(60)  NOT NULL DEFAULT 'Karnataka',
     district      VARCHAR(80)  NOT NULL,
-    locality      VARCHAR(120) NOT NULL,
-    pincode       CHAR(6)      NOT NULL CHECK (pincode ~ '^[1-9][0-9]{5}$'),
-    UNIQUE (state, district, locality, pincode)
+    taluk         VARCHAR(80)  NOT NULL,
+    locality      VARCHAR(120),
+    pincode       CHAR(6)      CHECK (pincode IS NULL OR pincode ~ '^[1-9][0-9]{5}$'),
+    UNIQUE (state, district, taluk)
 );
 
 CREATE TABLE promoter (
     promoter_id          SERIAL PRIMARY KEY,
-    name                 VARCHAR(150) NOT NULL,
-    entity_type          VARCHAR(30)  NOT NULL
-                         CHECK (entity_type IN ('Company','LLP','Partnership','Proprietorship','Individual','Society')),
-    cin_llpin            VARCHAR(25)  UNIQUE,
+    name                 VARCHAR(250) NOT NULL,
+    entity_type          VARCHAR(30)
+                         CHECK (entity_type IN ('Company','LLP','Partnership','Proprietorship','Individual',
+                                                'Society','Government','Other')),
+    pan                  CHAR(10)     UNIQUE CHECK (pan IS NULL OR pan ~ '^[A-Z]{5}[0-9]{4}[A-Z]$'),
+    cin_llpin            VARCHAR(60),
+    name_key             VARCHAR(250) NOT NULL,   -- normalised name, used to match index-only rows
     exp_years_total      SMALLINT     NOT NULL DEFAULT 0 CHECK (exp_years_total >= 0),
     exp_years_post_rera  SMALLINT     NOT NULL DEFAULT 0 CHECK (exp_years_post_rera >= 0),
     -- composite attribute "address"
-    street               VARCHAR(200),
+    street               TEXT,
     city                 VARCHAR(80),
     pincode              CHAR(6) CHECK (pincode IS NULL OR pincode ~ '^[1-9][0-9]{5}$'),
     CHECK (exp_years_post_rera <= exp_years_total)
@@ -46,18 +57,31 @@ CREATE TABLE promoter_phone (
 CREATE TABLE project (
     project_id           SERIAL PRIMARY KEY,
     rera_reg_no          VARCHAR(60)  NOT NULL UNIQUE,
-    name                 VARCHAR(150) NOT NULL,
+    application_no       VARCHAR(60)  NOT NULL UNIQUE,
+    portal_id            INT          UNIQUE,              -- portal's internal id (details page)
+    name                 VARCHAR(250) NOT NULL,
     project_type         VARCHAR(20)  NOT NULL
                          CHECK (project_type IN ('Residential','Commercial','Mixed','Plotted')),
     status               VARCHAR(20)  NOT NULL DEFAULT 'Ongoing'
-                         CHECK (status IN ('Ongoing','Completed','Lapsed','Revoked','Stalled')),
-    start_date           DATE         NOT NULL,
-    promised_completion  DATE         NOT NULL,
-    reg_valid_upto       DATE         NOT NULL,
-    total_units          INT          NOT NULL CHECK (total_units > 0),
+                         CHECK (status IN ('Ongoing','Completed','Lapsed','Revoked','Stalled','Withdrawn','Transferred')),
+    status_reason        TEXT,                              -- authority's remark, as published
+    start_date           DATE,                              -- NULL: not published (index-only rows)
+    approved_on          DATE,
+    promised_completion  DATE         NOT NULL,             -- completion date promised at registration
+    reg_valid_upto       DATE         NOT NULL,             -- current validity, after extensions
+    completion_applied_on DATE,                             -- promoter applied for completion
+    total_units          INT          CHECK (total_units > 0),
+    est_cost             NUMERIC(16,2) CHECK (est_cost >= 0),
+    land_area_sqm        NUMERIC(14,2) CHECK (land_area_sqm >= 0),
+    address              TEXT,
+    pincode              CHAR(6)      CHECK (pincode IS NULL OR pincode ~ '^[1-9][0-9]{5}$'),
+    approving_authority  VARCHAR(200),
+    detail_level         VARCHAR(5)   NOT NULL DEFAULT 'index' CHECK (detail_level IN ('index','full')),
+    data_origin          data_origin  NOT NULL,
     location_id          INT          NOT NULL REFERENCES location,          -- hosts (N:1, total)
     promoter_id          INT          NOT NULL REFERENCES promoter,          -- develops (N:1, total)
-    CHECK (promised_completion > start_date)
+    CHECK (promised_completion > start_date),
+    CHECK (reg_valid_upto >= promised_completion)
 );
 
 -- co-promotes (M:N between project and additional promoters)
@@ -73,8 +97,10 @@ CREATE TABLE escrow_account (
     account_id       SERIAL PRIMARY KEY,
     project_id       INT          NOT NULL UNIQUE REFERENCES project ON DELETE CASCADE,
     bank_name        VARCHAR(100) NOT NULL,
+    branch           VARCHAR(100),
+    ifsc             CHAR(11)     CHECK (ifsc IS NULL OR ifsc ~ '^[A-Z]{4}0[A-Z0-9]{6}$'),
     min_deposit_pct  NUMERIC(5,2) NOT NULL DEFAULT 70 CHECK (min_deposit_pct BETWEEN 0 AND 100),
-    is_compliant     BOOLEAN      NOT NULL DEFAULT TRUE
+    is_compliant     BOOLEAN      NOT NULL DEFAULT TRUE    -- misuse shows up via EXCESS_WITHDRAWAL flags
 );
 
 -- weak entity REG_EXTENSION identified by (project, new_valid_upto)
@@ -82,8 +108,9 @@ CREATE TABLE reg_extension (
     project_id      INT  NOT NULL REFERENCES project ON DELETE CASCADE,
     new_valid_upto  DATE NOT NULL,
     old_valid_upto  DATE NOT NULL,
-    reason          TEXT NOT NULL,
-    granted_on      DATE NOT NULL,
+    reason          TEXT NOT NULL,                 -- 'COVID-19' / 'Section 6' / 'Further'
+    granted_on      DATE NOT NULL,                 -- derived = old_valid_upto when the portal gives no date
+    data_origin     data_origin NOT NULL,
     PRIMARY KEY (project_id, new_valid_upto),
     CHECK (new_valid_upto > old_valid_upto)
 );
@@ -103,7 +130,7 @@ CREATE TABLE litigation (
 
 CREATE TABLE approval_type (
     type_id            SERIAL PRIMARY KEY,
-    name               VARCHAR(100) NOT NULL UNIQUE,
+    name               VARCHAR(150) NOT NULL UNIQUE,
     issuing_authority  VARCHAR(120) NOT NULL,
     is_mandatory       BOOLEAN      NOT NULL DEFAULT TRUE
 );
@@ -117,6 +144,7 @@ CREATE TABLE project_approval (
     applied_on   DATE,
     granted_on   DATE,
     valid_until  DATE,
+    data_origin  data_origin NOT NULL,             -- granted_on is derived (portal gives application date only)
     PRIMARY KEY (project_id, type_id),
     CHECK (granted_on IS NULL OR applied_on IS NULL OR granted_on >= applied_on),
     CHECK (status <> 'Granted' OR granted_on IS NOT NULL)
@@ -127,8 +155,9 @@ CREATE TABLE borrowing (
     borrowing_id        SERIAL PRIMARY KEY,
     project_id          INT NOT NULL REFERENCES project ON DELETE CASCADE,
     lender_name         VARCHAR(120)  NOT NULL,
-    amount_borrowed     NUMERIC(14,2) NOT NULL CHECK (amount_borrowed > 0),
-    outstanding_amount  NUMERIC(14,2) NOT NULL CHECK (outstanding_amount >= 0),
+    amount_borrowed     NUMERIC(16,2) NOT NULL CHECK (amount_borrowed > 0),
+    outstanding_amount  NUMERIC(16,2) NOT NULL CHECK (outstanding_amount >= 0),
+    data_origin         data_origin   NOT NULL,
     CHECK (outstanding_amount <= amount_borrowed)
 );
 
@@ -144,6 +173,8 @@ CREATE TABLE quarterly_update (
     filed_on             DATE,
     overall_pct_done     NUMERIC(5,2) NOT NULL CHECK (overall_pct_done BETWEEN 0 AND 100),
     expected_completion  DATE,
+    litigation_disclosed BOOLEAN NOT NULL DEFAULT FALSE,   -- "Any litigations on the project?" answer
+    -- due_date is derived: quarter_end + 15 days (K-RERA filing deadline)
     -- derived attribute is_late
     is_late              BOOLEAN GENERATED ALWAYS AS (filed_on IS NULL OR filed_on > due_date) STORED,
     PRIMARY KEY (project_id, quarter_end),
@@ -155,7 +186,8 @@ CREATE TABLE inventory_snapshot (
     project_id        INT  NOT NULL,
     quarter_end       DATE NOT NULL,
     unit_type         VARCHAR(20) NOT NULL,     -- 1BHK, 2BHK, 3BHK, Shop, Plot ...
-    carpet_area_sqm   NUMERIC(8,2) NOT NULL CHECK (carpet_area_sqm > 0),
+    carpet_area_sqm   NUMERIC(8,2) CHECK (carpet_area_sqm > 0),
+    -- the portal reports "booked" only; sold_units stays 0 for scraped rows
     sanctioned_units  INT NOT NULL CHECK (sanctioned_units >= 0),
     booked_units      INT NOT NULL DEFAULT 0 CHECK (booked_units >= 0),
     sold_units        INT NOT NULL DEFAULT 0 CHECK (sold_units >= 0),
@@ -168,11 +200,12 @@ CREATE TABLE inventory_snapshot (
 CREATE TABLE financial_progress (
     project_id           INT  NOT NULL,
     quarter_end          DATE NOT NULL,
-    est_total_cost       NUMERIC(14,2) NOT NULL CHECK (est_total_cost > 0),
-    cost_incurred        NUMERIC(14,2) NOT NULL CHECK (cost_incurred >= 0),
-    amount_withdrawn     NUMERIC(14,2) NOT NULL CHECK (amount_withdrawn >= 0),
-    receivables          NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (receivables >= 0),
-    balance_to_complete  NUMERIC(14,2) NOT NULL CHECK (balance_to_complete >= 0),
+    est_total_cost       NUMERIC(16,2) NOT NULL CHECK (est_total_cost > 0),
+    cost_incurred        NUMERIC(16,2) NOT NULL CHECK (cost_incurred >= 0),
+    amount_collected     NUMERIC(16,2) CHECK (amount_collected >= 0),  -- advance from buyers
+    amount_withdrawn     NUMERIC(16,2) NOT NULL CHECK (amount_withdrawn >= 0),
+    amount_borrowed      NUMERIC(16,2) CHECK (amount_borrowed >= 0),
+    balance_to_complete  NUMERIC(16,2) NOT NULL CHECK (balance_to_complete >= 0),  -- derived: est - incurred
     PRIMARY KEY (project_id, quarter_end),
     FOREIGN KEY (project_id, quarter_end) REFERENCES quarterly_update ON DELETE CASCADE
 );
@@ -191,6 +224,7 @@ CREATE TABLE work_progress (
     pct_done             NUMERIC(5,2) NOT NULL CHECK (pct_done BETWEEN 0 AND 100),
     is_proposed          BOOLEAN NOT NULL DEFAULT TRUE,
     expected_completion  DATE,
+    actual_completion    DATE,
     PRIMARY KEY (project_id, quarter_end, item_id),
     FOREIGN KEY (project_id, quarter_end) REFERENCES quarterly_update ON DELETE CASCADE
 );
@@ -208,7 +242,12 @@ CREATE TABLE complaint_category (
 CREATE TABLE complaint (
     complaint_id   SERIAL PRIMARY KEY,
     complaint_no   VARCHAR(40) NOT NULL UNIQUE,
-    project_id     INT  NOT NULL REFERENCES project ON DELETE CASCADE,     -- receives
+    project_id     INT  REFERENCES project ON DELETE CASCADE,     -- receives (NULL = not matched yet)
+    promoter_id    INT  REFERENCES promoter ON DELETE CASCADE,    -- against
+    respondent_name TEXT,                                         -- as published; used for matching
+    match_confidence NUMERIC(4,3) CHECK (match_confidence BETWEEN 0 AND 1),
+    portal_status  VARCHAR(60),                                   -- e.g. 'DISPOSED AUTHORITY BENCH5'
+    data_origin    data_origin NOT NULL,
     category_id    INT  REFERENCES complaint_category,                   -- classifies (NULL until classified)
     description    TEXT NOT NULL,
     relief_sought  TEXT,
@@ -217,7 +256,8 @@ CREATE TABLE complaint (
                    CHECK (status IN ('Open','Hearing','Resolved','Dismissed','Withdrawn')),
     outcome        TEXT,
     resolved_on    DATE,
-    CHECK (resolved_on IS NULL OR resolved_on >= filed_on)
+    CHECK (resolved_on IS NULL OR resolved_on >= filed_on),
+    CHECK (project_id IS NOT NULL OR promoter_id IS NOT NULL OR respondent_name IS NOT NULL)
 );
 
 CREATE TABLE score_model (
@@ -355,7 +395,10 @@ CREATE TABLE ai_summary (
 -- ---------------------------------------------------------------------
 CREATE INDEX idx_project_promoter      ON project (promoter_id);
 CREATE INDEX idx_project_location      ON project (location_id);
-CREATE INDEX idx_project_name_trgm     ON project (lower(name));
+CREATE INDEX idx_project_name_lower    ON project (lower(name));
+CREATE INDEX idx_project_status        ON project (status);
+CREATE INDEX idx_promoter_name_key     ON promoter (name_key);
+CREATE INDEX idx_complaint_promoter    ON complaint (promoter_id);
 CREATE INDEX idx_litigation_promoter   ON litigation (promoter_id);
 CREATE INDEX idx_litigation_project    ON litigation (project_id);
 CREATE INDEX idx_borrowing_project     ON borrowing (project_id);
