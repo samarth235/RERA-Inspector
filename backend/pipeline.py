@@ -32,7 +32,7 @@ def _start_run(cur, task: str, model: str, **refs) -> int:
 def _run_ai(task: str, fn, *args, **refs) -> tuple[int, ai.AIResult]:
     """Record the run, call the AI, store raw output or the error."""
     with cursor() as cur:
-        run_id = _start_run(cur, task, ai.MODEL if ai.claude_enabled() else ai.FALLBACK_NAME, **refs)
+        run_id = _start_run(cur, task, ai.engine_name(), **refs)
     try:
         result = fn(*args)
     except Exception as e:   # recorded for audit, then re-raised to the API caller
@@ -81,13 +81,15 @@ def validate(entity: str, field: str, value: str, existing: dict | None) -> tupl
     return v, None
 
 
-def _stage(cur, run_id: int, entity: str, field: str, value: str, conf: float, snippet: str, note: str | None):
+def _stage(cur, run_id: int, entity: str, field: str, value: str, conf: float, snippet: str, note: str | None,
+           target_id: int | None = None):
     if conf < REVIEW_THRESHOLD:
         note = "; ".join(x for x in (note, f"low confidence ({conf:.2f})") if x)
     cur.execute("""INSERT INTO extraction_staging
-                   (run_id, target_entity, field_name, extracted_value, confidence, source_snippet, validation_note)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                (run_id, entity, field, value, max(0, min(1, conf)), snippet, note))
+                   (run_id, target_entity, target_id, field_name, extracted_value, confidence, source_snippet,
+                    validation_note)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (run_id, entity, target_id, field, value, max(0, min(1, conf)), snippet, note))
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +153,9 @@ def process_document(doc_id: int) -> dict:
 # ---------------------------------------------------------------------------
 # 2. Complaint classification
 # ---------------------------------------------------------------------------
+AUTO_APPROVE = 0.85            # batch results at/above this become verified without manual review
+
+
 def classify(complaint_id: int) -> dict:
     with cursor() as cur:
         cur.execute("SELECT * FROM complaint WHERE complaint_id=%s", (complaint_id,))
@@ -164,51 +169,135 @@ def classify(complaint_id: int) -> dict:
     note = None if d["category"] in known else "category not in master list"
     with cursor() as cur:
         _stage(cur, run_id, "complaint", "category", d["category"], float(d.get("confidence", 0)),
-               d.get("rationale", ""), note)
+               d.get("rationale", ""), note, complaint_id)
         _stage(cur, run_id, "complaint", "ai_severity", d.get("severity", ""), float(d.get("confidence", 0)),
-               d.get("rationale", ""), "informational: severity is not stored as verified data")
+               d.get("rationale", ""), "informational: severity is not stored as verified data", complaint_id)
     return {"run_id": run_id, "model": res.model_name, **d}
 
 
+def classify_all(batch_size: int = 40, limit: int | None = None) -> dict:
+    """Classify every unclassified complaint. Identical texts are sent once (portal subjects repeat a lot).
+
+    Each batch is one audited ai_processing_run. Confident results (>= AUTO_APPROVE) are staged as
+    'auto_approved' and written to complaint.category_id; the rest wait in the review queue.
+    """
+    with cursor() as cur:
+        cur.execute("""SELECT complaint_id, COALESCE(NULLIF(relief_sought, ''), description) AS text
+                       FROM complaint c
+                       WHERE category_id IS NULL
+                         AND NOT EXISTS (SELECT 1 FROM extraction_staging s
+                                         WHERE s.target_entity = 'complaint' AND s.target_id = c.complaint_id
+                                           AND s.field_name = 'category' AND s.review_status = 'pending')""")
+        rows = cur.fetchall()
+        cur.execute("SELECT * FROM complaint_category ORDER BY category_id")
+        cats = cur.fetchall()
+    by_text: dict[str, list[int]] = {}
+    for r in rows:
+        by_text.setdefault(" ".join(r["text"].split())[:600], []).append(r["complaint_id"])
+    texts = list(by_text)[:limit] if limit else list(by_text)
+    stats = {"complaints": sum(len(by_text[t]) for t in texts), "distinct_texts": len(texts),
+             "auto_approved": 0, "to_review": 0, "failed_batches": 0}
+    for i in range(0, len(texts), batch_size):
+        chunk = texts[i:i + batch_size]
+        try:
+            run_id, res = _run_ai("classify_batch", ai.classify_batch, chunk, cats)
+        except ai.AIError:
+            stats["failed_batches"] += 1
+            continue
+        with cursor() as cur:
+            cur.execute("SET LOCAL rera.auto_score = 'off'")    # bulk: caller rescores once at the end
+            for text, d in zip(chunk, res.data["items"]):
+                conf = float(d.get("confidence", 0))
+                for cid in by_text[text]:
+                    _stage(cur, run_id, "complaint", "category", d["category"], conf, d.get("rationale", ""),
+                           None, cid)
+                    if conf >= AUTO_APPROVE:
+                        cur.execute("""UPDATE extraction_staging SET review_status='auto_approved', promoted_on=now()
+                                       WHERE staging_id = currval('extraction_staging_staging_id_seq')""")
+                        cur.execute("""UPDATE complaint SET category_id = (SELECT category_id FROM complaint_category
+                                       WHERE name=%s) WHERE complaint_id=%s""", (d["category"], cid))
+                        stats["auto_approved"] += 1
+                    else:
+                        stats["to_review"] += 1
+    return stats
+
+
 # ---------------------------------------------------------------------------
-# 3. Risk summary (grounded only in verified data + rule-based flags)
+# 3. Risk explanation + Q&A (grounded only in verified data, rule flags and ML evidence)
 # ---------------------------------------------------------------------------
 def build_context(project_id: int) -> dict:
     with cursor() as cur:
         cur.execute("SELECT * FROM v_project_overview WHERE project_id=%s", (project_id,))
         project = cur.fetchone()
+        if not project:
+            raise ValueError("project not found")
+        cur.execute("""SELECT status_reason, approved_on, completion_applied_on, est_cost, address,
+                              approving_authority, data_origin FROM project WHERE project_id=%s""", (project_id,))
+        project.update(cur.fetchone())
         cur.execute("SELECT * FROM v_latest_score WHERE project_id=%s", (project_id,))
         score = cur.fetchone()
-        cur.execute("SELECT flag_type, severity, detail FROM red_flag WHERE score_id=%s", (score["score_id"],))
-        flags = cur.fetchall()
-        cur.execute("""SELECT quarter_end, filed_on, overall_pct_done, expected_completion, is_late
-                       FROM quarterly_update WHERE project_id=%s ORDER BY quarter_end DESC LIMIT 1""", (project_id,))
+        flags = []
+        if score:
+            cur.execute("SELECT flag_type, severity, detail FROM red_flag WHERE score_id=%s", (score["score_id"],))
+            flags = cur.fetchall()
+        cur.execute("""SELECT q.quarter_end, q.filed_on, q.overall_pct_done, q.is_late, q.litigation_disclosed,
+                              f.est_total_cost, f.cost_incurred, f.amount_collected, f.amount_withdrawn,
+                              f.amount_borrowed
+                       FROM quarterly_update q LEFT JOIN financial_progress f USING (project_id, quarter_end)
+                       WHERE q.project_id=%s ORDER BY q.quarter_end DESC LIMIT 1""", (project_id,))
         qpr = cur.fetchone()
+        cur.execute("""SELECT unit_type, sanctioned_units, booked_units FROM inventory_snapshot
+                       WHERE project_id=%s AND quarter_end = (SELECT MAX(quarter_end) FROM inventory_snapshot
+                                                               WHERE project_id=%s)""", (project_id, project_id))
+        units = cur.fetchall()
+        cur.execute("""SELECT reason, old_valid_upto, new_valid_upto FROM reg_extension
+                       WHERE project_id=%s ORDER BY new_valid_upto""", (project_id,))
+        extensions = cur.fetchall()
         cur.execute("""SELECT COALESCE(cc.name,'Unclassified') AS category, c.status, COUNT(*) AS n
                        FROM complaint c LEFT JOIN complaint_category cc USING (category_id)
                        WHERE c.project_id=%s GROUP BY 1,2 ORDER BY 3 DESC""", (project_id,))
         complaints = cur.fetchall()
         cur.execute("SELECT * FROM v_builder_track_record WHERE promoter_id=%s", (project["promoter_id"],))
         builder = cur.fetchone()
-        cur.execute("""SELECT total_score, computed_on::date AS on FROM health_score
-                       WHERE project_id=%s ORDER BY computed_on DESC LIMIT 6""", (project_id,))
-        trend = cur.fetchall()
-    return {"project": project, "score": score, "red_flags": flags, "latest_qpr": qpr,
-            "complaints_by_category": complaints, "builder_track_record": builder, "recent_score_trend": trend}
+        cur.execute("SELECT probability, ml_band, version FROM v_ml_risk WHERE project_id=%s", (project_id,))
+        ml = cur.fetchone()
+        if ml:
+            cur.execute("""SELECT c.feature, c.feature_value, c.delta FROM ml_contribution c
+                           JOIN ml_prediction p USING (prediction_id)
+                           JOIN ml_model m ON m.model_id = p.model_id AND m.is_active AND m.task = 'distress'
+                           WHERE p.project_id=%s ORDER BY abs(c.delta) DESC""", (project_id,))
+            ml["top_factors"] = cur.fetchall()
+            cur.execute("""SELECT a.quarter_end, a.reason FROM ml_anomaly a
+                           JOIN ml_model m ON m.model_id = a.model_id AND m.is_active
+                           WHERE a.project_id=%s AND a.is_anomaly""", (project_id,))
+            ml["qpr_anomaly"] = cur.fetchone()
+    return {"project": project, "score": score, "red_flags": flags, "latest_qpr": qpr, "units_latest": units,
+            "extensions": extensions, "complaints_by_category": complaints, "builder_track_record": builder,
+            "ml": ml}
 
 
 def summarise(project_id: int) -> dict:
     ctx = json.loads(json.dumps(build_context(project_id), default=str))
     run_id, res = _run_ai("risk_summary", ai.risk_summary, ctx, project_id=project_id)
     valid_flags = {f["flag_type"] for f in ctx["red_flags"]}
+    # grounding guard: a "risk" the model cites must be an actual rule/ML flag on this score
     res.data["key_risks"] = [r for r in res.data.get("key_risks", []) if r.get("flag_type") in valid_flags]
     with cursor() as cur:
         cur.execute("""INSERT INTO ai_summary (project_id, score_id, run_id, summary_text)
                        VALUES (%s,%s,%s,%s) RETURNING summary_id, created_on""",
-                    (project_id, ctx["score"]["score_id"], run_id, json.dumps(res.data)))
+                    (project_id, (ctx["score"] or {}).get("score_id"), run_id, json.dumps(res.data)))
         row = cur.fetchone()
     return {"summary_id": row["summary_id"], "created_on": row["created_on"], "run_id": run_id,
             "model": res.model_name, **res.data}
+
+
+def ask(project_id: int, question: str) -> dict:
+    question = " ".join(question.split())[:500]
+    if not question:
+        raise ValueError("empty question")
+    ctx = json.loads(json.dumps(build_context(project_id), default=str))
+    run_id, res = _run_ai("answer_question", ai.answer_question, ctx, question, project_id=project_id)
+    return {"run_id": run_id, "model": res.model_name, "question": question, **res.data}
 
 
 # ---------------------------------------------------------------------------
@@ -235,14 +324,16 @@ def promote_run(run_id: int, reviewer_id: int | None) -> dict:
             by.setdefault(r["target_entity"], {})[r["field_name"]] = r["extracted_value"]
         changes: list[str] = []
 
-        if run["task"] == "classify_complaint":
-            cat = by.get("complaint", {}).get("category")
-            if not cat:
+        if run["task"] in ("classify_complaint", "classify_batch"):
+            cats = [(r["target_id"] or run["complaint_id"], r["extracted_value"]) for r in rows
+                    if r["target_entity"] == "complaint" and r["field_name"] == "category"]
+            if not cats:
                 raise PromotionError("approve the 'category' field to promote")
-            cur.execute("UPDATE complaint SET category_id=(SELECT category_id FROM complaint_category WHERE name=%s) "
-                        "WHERE complaint_id=%s", (cat, run["complaint_id"]))
-            changes.append(f"complaint {run['complaint_id']} classified as {cat}")
-            project_id = run["project_id"]
+            for cid, cat in cats:
+                cur.execute("UPDATE complaint SET category_id=(SELECT category_id FROM complaint_category "
+                            "WHERE name=%s) WHERE complaint_id=%s RETURNING project_id", (cat, cid))
+                changes.append(f"complaint {cid} classified as {cat}")
+                project_id = (cur.fetchone() or {}).get("project_id")
         else:
             project_id = run["project_id"] or run["doc_project"]
             pf = by.get("project", {})
@@ -287,8 +378,11 @@ def promote_run(run_id: int, reviewer_id: int | None) -> dict:
 
         cur.execute("UPDATE extraction_staging SET promoted_on=now(), reviewed_by=COALESCE(reviewed_by,%s) "
                     "WHERE run_id=%s AND review_status='approved' AND promoted_on IS NULL", (reviewer_id, run_id))
-        cur.execute("SELECT compute_health_score(%s) AS score_id", (project_id,))
-        score_id = cur.fetchone()["score_id"]
+        score_id = None
+        if project_id:
+            cur.execute("SELECT compute_health_score(%s) AS score_id FROM project "
+                        "WHERE project_id=%s AND detail_level='full'", (project_id, project_id))
+            score_id = (cur.fetchone() or {}).get("score_id")
     return {"project_id": project_id, "changes": changes, "new_score_id": score_id}
 
 

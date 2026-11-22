@@ -426,7 +426,9 @@ CREATE OR REPLACE TRIGGER complaint_status_stamp BEFORE INSERT OR UPDATE OF stat
 CREATE OR REPLACE FUNCTION trg_auto_rescore() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF COALESCE(current_setting('rera.auto_score', true), 'on') <> 'off' THEN
+    -- only scored projects (full portal details); complaints may be linked to a builder only
+    IF COALESCE(current_setting('rera.auto_score', true), 'on') <> 'off'
+       AND EXISTS (SELECT 1 FROM project WHERE project_id = NEW.project_id AND detail_level = 'full') THEN
         PERFORM compute_health_score(NEW.project_id);
     END IF;
     RETURN NULL;

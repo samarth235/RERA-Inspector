@@ -10,3 +10,4 @@ docker compose up -d --wait
 "$PY" -m scraper details --limit "${DETAIL_LIMIT:-1000}"
 "$PY" -m etl
 "$PY" -m ml
+"$PY" -m backend classify     # Gemini; responses cached in Mongo ai_cache, so rebuilds are free

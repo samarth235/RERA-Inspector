@@ -67,9 +67,9 @@ async function refreshBadges() {
     const nb = document.getElementById("notif-badge");
     nb.textContent = unread;
     nb.classList.toggle("hidden", !unread);
-    document.getElementById("ai-mode").innerHTML = s.ai_mode === "claude"
-      ? `AI engine: <b>Claude API</b><br><span class="mono">${esc(s.ai_model)}</span>`
-      : `AI engine: <b>Offline rule-based</b><br><span class="muted">Set ANTHROPIC_API_KEY to use Claude</span>`;
+    document.getElementById("ai-mode").innerHTML = s.ai_mode === "gemini"
+      ? `AI engine: <b>Gemini (Vertex AI)</b><br><span class="mono">${esc(s.ai_model)}</span>`
+      : `AI engine: <b>Offline rule-based</b><br><span class="muted">Set GOOGLE_CLOUD_PROJECT to use Gemini</span>`;
   } catch (_) { /* badges are non-critical */ }
 }
 

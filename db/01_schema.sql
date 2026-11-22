@@ -349,7 +349,7 @@ CREATE TABLE source_document (
 
 CREATE TABLE ai_processing_run (
     run_id         SERIAL PRIMARY KEY,
-    task           VARCHAR(30) NOT NULL CHECK (task IN ('extract_fields','classify_complaint','risk_summary')),
+    task           VARCHAR(30) NOT NULL CHECK (task IN ('extract_fields','classify_complaint','classify_batch','risk_summary','answer_question')),
     doc_id         INT REFERENCES source_document ON DELETE CASCADE,
     complaint_id   INT REFERENCES complaint       ON DELETE CASCADE,
     project_id     INT REFERENCES project         ON DELETE CASCADE,
@@ -368,12 +368,13 @@ CREATE TABLE extraction_staging (
     staging_id       SERIAL PRIMARY KEY,
     run_id           INT NOT NULL REFERENCES ai_processing_run ON DELETE CASCADE,
     target_entity    VARCHAR(30) NOT NULL,          -- project / project_approval / complaint ...
+    target_id        INT,                           -- row the value is for (batch runs cover many rows)
     field_name       VARCHAR(60) NOT NULL,
     extracted_value  TEXT,
     confidence       NUMERIC(4,3) NOT NULL CHECK (confidence BETWEEN 0 AND 1),
     source_snippet   TEXT,
     validation_note  TEXT,                          -- format / contradiction checks
-    review_status    VARCHAR(12) NOT NULL DEFAULT 'pending'
+    review_status    VARCHAR(15) NOT NULL DEFAULT 'pending'
                      CHECK (review_status IN ('pending','approved','rejected','auto_approved')),
     reviewed_by      INT REFERENCES app_user,
     reviewed_on      TIMESTAMPTZ,

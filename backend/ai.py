@@ -1,20 +1,25 @@
-"""AI layer: document field extraction, complaint classification, risk summaries.
+"""AI layer: document field extraction, complaint classification, risk explanations, grounded Q&A.
 
-Uses the Claude API when credentials are configured (ANTHROPIC_API_KEY).
-Otherwise falls back to a transparent rule-based engine so the system still works
-offline. Every result records which engine/model produced it, and nothing produced
-here is written to verified tables without passing validation and human review.
+Uses Google Gemini on Vertex AI (google-genai SDK, structured JSON output) when a GCP project is
+configured. Otherwise falls back to a transparent rule-based engine so the system still works
+offline. Every result records which engine/model produced it, and nothing produced here is
+written to verified tables without passing validation and review.
+
+Responses are cached in MongoDB `ai_cache` (keyed by model + prompt), so rebuilding the
+database or re-running a batch never pays for the same call twice.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
-from typing import Any
+from datetime import datetime
 
-MODEL = os.getenv("RERA_AI_MODEL", "claude-opus-5-5")
+MODEL = os.getenv("RERA_AI_MODEL", "gemini-3.8-flash")
+GCP_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT", "")
+GCP_LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "global")
 FALLBACK_NAME, FALLBACK_VERSION = "rule-based-fallback", "1.0"
 
 
@@ -29,61 +34,89 @@ class AIError(RuntimeError):
     pass
 
 
-def claude_enabled() -> bool:
+def ai_enabled() -> bool:
     if os.getenv("RERA_AI_MODE", "").lower() == "offline":
         return False
-    return bool(os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN"))
+    return bool(GCP_PROJECT)
+
+
+def engine_name() -> str:
+    return MODEL if ai_enabled() else FALLBACK_NAME
 
 
 # ---------------------------------------------------------------------------
-# Claude API
+# Gemini on Vertex AI
 # ---------------------------------------------------------------------------
 _client = None
 
 
-def _claude(system: str, user: str, schema: dict, effort: str) -> AIResult:
-    import anthropic
+def _cache():
+    try:
+        from scraper.krera import db
+        return db()["ai_cache"]
+    except Exception:          # Mongo down: run uncached rather than fail
+        return None
+
+
+def _gemini(system: str, user: str, schema: dict) -> AIResult:
+    from google import genai
+    from google.genai import errors, types
+
+    key = hashlib.sha256(json.dumps([MODEL, system, user, schema], sort_keys=True).encode()).hexdigest()
+    cache = _cache()
+    if cache is not None and (hit := cache.find_one({"_id": key})):
+        return AIResult(hit["data"], MODEL, hit["model_version"])
 
     global _client
     if _client is None:
-        _client = anthropic.Anthropic()
+        _client = genai.Client(vertexai=True, project=GCP_PROJECT, location=GCP_LOCATION)
     try:
-        resp = _client.beta.messages.create(
-            model=MODEL,
-            max_tokens=16000,
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",                      # re-run on a fallback model if declined
-            system=system,
-            messages=[{"role": "user", "content": user}],
-            output_config={"effort": effort,
-                           "format": {"type": "json_schema", "schema": schema}},
-        )
-    except anthropic.RateLimitError as e:
-        raise AIError("Claude API rate limit reached, retry shortly") from e
-    except anthropic.AuthenticationError as e:
-        raise AIError("Claude API credentials rejected") from e
-    except anthropic.APIStatusError as e:
-        raise AIError(f"Claude API error {e.status_code}: {e.message}") from e
-    except anthropic.APIConnectionError as e:
-        raise AIError("Could not reach the Claude API") from e
+        resp = _client.models.generate_content(
+            model=MODEL, contents=user,
+            config=types.GenerateContentConfig(system_instruction=system, temperature=0.2,
+                                               response_mime_type="application/json",
+                                               response_json_schema=schema))
+    except errors.APIError as e:
+        if e.code == 429:
+            raise AIError("Gemini quota/rate limit reached, retry shortly") from e
+        if e.code in (401, 403):
+            raise AIError("Vertex AI credentials rejected (run: gcloud auth application-default login)") from e
+        raise AIError(f"Gemini API error {e.code}: {e.message}") from e
+    except Exception as e:     # network / auth discovery problems
+        raise AIError(f"Could not reach Vertex AI: {e}") from e
 
-    if resp.stop_reason == "refusal":
-        raise AIError("The model declined this request")
-    if resp.stop_reason == "max_tokens":
+    cand = (resp.candidates or [None])[0]
+    reason = getattr(getattr(cand, "finish_reason", None), "name", "")
+    if reason in ("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "RECITATION"):
+        raise AIError(f"The model declined this request ({reason})")
+    if reason == "MAX_TOKENS":
         raise AIError("Model output was truncated")
-    text = next((b.text for b in resp.content if b.type == "text"), None)
-    if text is None:
-        raise AIError("Model returned no text output")
-    return AIResult(json.loads(text), resp.model, "api")
+    if not resp.text:
+        raise AIError("Model returned no output")
+    try:
+        data = json.loads(resp.text)
+    except json.JSONDecodeError as e:
+        raise AIError("Model returned malformed JSON") from e
+    version = resp.model_version or "vertex"
+    if cache is not None:
+        cache.replace_one({"_id": key}, {"_id": key, "data": data, "model": MODEL, "model_version": version,
+                                         "created": datetime.now()}, upsert=True)
+    return AIResult(data, MODEL, version)
 
 
 def _obj(props: dict) -> dict:
-    return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
+    return {"type": "object", "properties": props, "required": list(props)}
 
 
 _S = {"type": "string"}
 _N = {"type": "number"}
+_B = {"type": "boolean"}
 _FIELD = _obj({"value": _S, "confidence": _N, "snippet": _S})
+
+
+def _arr(item: dict) -> dict:
+    return {"type": "array", "items": item}
+
 
 EXTRACT_SCHEMA = _obj({
     "document_kind": _S,
@@ -92,9 +125,8 @@ EXTRACT_SCHEMA = _obj({
         "reg_valid_upto", "total_units", "status")}),
     "promoter": _obj({k: _FIELD for k in ("name", "cin_llpin")}),
     "location": _obj({k: _FIELD for k in ("state", "district", "locality", "pincode")}),
-    "approvals": {"type": "array", "items": _obj({
-        "approval_type": _S, "status": _S, "granted_on": _S, "valid_until": _S,
-        "confidence": _N, "snippet": _S})},
+    "approvals": _arr(_obj({"approval_type": _S, "status": _S, "granted_on": _S, "valid_until": _S,
+                            "confidence": _N, "snippet": _S})),
     "quarterly_update": _obj({k: _FIELD for k in ("quarter_end", "overall_pct_done")}),
 })
 
@@ -102,66 +134,99 @@ EXTRACT_SYSTEM = """You extract structured facts from Indian real-estate (RERA) 
 Rules:
 - Extract only what the document states. Never infer or invent values. If a field is absent, return an empty string for value, 0 for confidence and an empty snippet.
 - Dates must be ISO format YYYY-MM-DD. total_units and overall_pct_done must be plain numbers.
-- project_type is one of Residential, Commercial, Mixed, Plotted. status is one of Ongoing, Completed, Lapsed, Revoked, Stalled.
+- project_type is one of Residential, Commercial, Mixed, Plotted. status is one of Ongoing, Completed, Lapsed, Revoked, Stalled, Withdrawn, Transferred.
 - Approval status is one of Not Applied, Applied, Granted, Rejected, Expired. Use the approval name as written.
 - confidence is your probability (0-1) that the value is correct and stated in the text.
 - snippet is the shortest exact quote from the document that supports the value (max 160 characters)."""
 
-CLASSIFY_SCHEMA = _obj({"category": _S, "severity": {"type": "string", "enum": ["Low", "Medium", "High", "Critical"]},
-                        "confidence": _N, "rationale": _S})
+CLASSIFY_SYSTEM = """You classify complaints filed by homebuyers with the Karnataka RERA authority.
+You get a numbered list of complaint subjects (often short, e.g. "Refund with interest").
+For each item choose exactly one category from the list provided and judge severity for the buyer.
+Base each judgement only on that item's text. If the text is too vague to tell, choose "Other" with low confidence.
+confidence is your probability (0-1) that the category is right. rationale: under 20 words, quoting the decisive words."""
 
 SUMMARY_SCHEMA = _obj({
     "summary": _S,
-    "key_risks": {"type": "array", "items": _obj({"flag_type": _S, "explanation": _S})},
-    "positives": {"type": "array", "items": _S},
-    "questions_to_ask": {"type": "array", "items": _S},
+    "key_risks": _arr(_obj({"flag_type": _S, "explanation": _S})),
+    "positives": _arr(_S),
+    "questions_to_ask": _arr(_S),
 })
 
-SUMMARY_SYSTEM = """You explain a real-estate project's risk assessment to an Indian homebuyer in plain language.
-You receive verified database records and a rule-based health score with red flags.
+SUMMARY_SYSTEM = """You explain a Karnataka real-estate project's risk assessment to a homebuyer in plain language.
+You receive verified records scraped from the K-RERA portal, a rule-based health score with red flags, and
+(where available) a machine-learning estimate with the factors behind it.
 Rules:
-- Use only the facts in the provided JSON. Do not add outside knowledge about the promoter or project.
-- The numeric score comes from fixed SQL rules; explain it, never change or re-score it.
-- Each key risk must reference one of the provided flag_type values.
+- Use only the facts in the provided JSON. Do not add outside knowledge about the builder or project.
+- The health score comes from fixed SQL rules; explain it, never change or re-score it. If there is no score,
+  say the full portal details for this project are not loaded and rely on the other facts.
+- The ML probability is a statistical estimate from similar past projects, not a finding about this project.
+  Present it that way, with its top factors, and never as a prediction that the project will fail.
+- Each key risk must reference one of the provided red_flags flag_type values.
 - Separate facts from interpretation. Do not give investment advice or say whether to buy.
-- summary: 3-5 sentences. questions_to_ask: 3-5 concrete questions the buyer should put to the promoter or RERA authority."""
+- Amounts are in Indian rupees; write large amounts in crore (1 crore = 10,000,000).
+- summary: 3-5 sentences. questions_to_ask: 3-5 concrete questions for the builder or the RERA authority."""
+
+QA_SCHEMA = _obj({"answer": _S, "facts_used": _arr(_S), "can_answer": _B})
+
+QA_SYSTEM = """You answer a homebuyer's question about one Karnataka real-estate project.
+Use ONLY the facts in the provided JSON (scraped from the K-RERA portal, rule-based flags, ML estimates).
+- If the JSON does not contain the answer, set can_answer=false and say what is not available; do not guess.
+- facts_used: the specific values you relied on, copied as short "field: value" strings.
+- Never give investment or legal advice; you may point to the RERA authority or a lawyer.
+- Answer in at most 5 sentences, in the language of the question."""
 
 
 # ---------------------------------------------------------------------------
 # Public functions
 # ---------------------------------------------------------------------------
 def extract_fields(text: str) -> AIResult:
-    if claude_enabled():
-        return _claude(EXTRACT_SYSTEM, f"<document>\n{text}\n</document>", EXTRACT_SCHEMA, "medium")
+    if ai_enabled():
+        return _gemini(EXTRACT_SYSTEM, f"<document>\n{text}\n</document>", EXTRACT_SCHEMA)
     return AIResult(_fallback_extract(text), FALLBACK_NAME, FALLBACK_VERSION)
 
 
 def classify_complaint(text: str, categories: list[dict]) -> AIResult:
+    res = classify_batch([text], categories)
+    return AIResult(res.data["items"][0], res.model_name, res.model_version)
+
+
+def classify_batch(texts: list[str], categories: list[dict]) -> AIResult:
+    """Classify many short complaint texts in one call. Returns {"items": [...]} in input order."""
     names = [c["name"] for c in categories]
-    if claude_enabled():
-        schema = json.loads(json.dumps(CLASSIFY_SCHEMA))
-        schema["properties"]["category"] = {"type": "string", "enum": names}
-        system = ("Classify a homebuyer complaint filed with a RERA authority into exactly one category "
-                  "and judge its severity for the buyer. Base the judgement only on the complaint text. "
-                  "rationale: one sentence quoting the decisive words.")
-        cat_list = "\n".join(f"- {c['name']} (severity weight {c['severity_weight']})" for c in categories)
-        return _claude(system, f"Categories:\n{cat_list}\n\n<complaint>\n{text}\n</complaint>", schema, "low")
-    return AIResult(_fallback_classify(text, categories), FALLBACK_NAME, FALLBACK_VERSION)
+    if not ai_enabled():
+        return AIResult({"items": [_fallback_classify(t, categories) for t in texts]},
+                        FALLBACK_NAME, FALLBACK_VERSION)
+    item = _obj({"index": {"type": "integer"}, "category": {"type": "string", "enum": names},
+                 "severity": {"type": "string", "enum": ["Low", "Medium", "High", "Critical"]},
+                 "confidence": _N, "rationale": _S})
+    cat_list = "\n".join(f"- {c['name']} (severity weight {c['severity_weight']})" for c in categories)
+    body = "\n".join(f"{i}. {t[:600]}" for i, t in enumerate(texts))
+    res = _gemini(CLASSIFY_SYSTEM, f"Categories:\n{cat_list}\n\nComplaints:\n{body}", _obj({"items": _arr(item)}))
+    by_idx = {it.get("index"): it for it in res.data.get("items", [])}
+    missing = [i for i in range(len(texts)) if i not in by_idx]
+    if missing:
+        raise AIError(f"Model skipped {len(missing)} of {len(texts)} complaints")
+    return AIResult({"items": [by_idx[i] for i in range(len(texts))]}, res.model_name, res.model_version)
 
 
 def risk_summary(context: dict) -> AIResult:
-    if claude_enabled():
-        return _claude(SUMMARY_SYSTEM, json.dumps(context, default=str, indent=1), SUMMARY_SCHEMA, "medium")
+    if ai_enabled():
+        return _gemini(SUMMARY_SYSTEM, json.dumps(context, default=str, indent=1), SUMMARY_SCHEMA)
     return AIResult(_fallback_summary(context), FALLBACK_NAME, FALLBACK_VERSION)
+
+
+def answer_question(context: dict, question: str) -> AIResult:
+    if ai_enabled():
+        user = f"<project_facts>\n{json.dumps(context, default=str, indent=1)}\n</project_facts>\n\nQuestion: {question}"
+        return _gemini(QA_SYSTEM, user, QA_SCHEMA)
+    return AIResult({"answer": "Questions need the Gemini engine; the offline engine can only show the facts "
+                               "and red flags on this page.", "facts_used": [], "can_answer": False},
+                    FALLBACK_NAME, FALLBACK_VERSION)
 
 
 # ---------------------------------------------------------------------------
 # Rule-based fallback engine (offline, deterministic, explainable)
 # ---------------------------------------------------------------------------
-_MONTHS = {m: i for i, m in enumerate(
-    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], start=1)}
-
-
 def to_iso_date(s: str) -> str | None:
     """Normalise common Indian date formats to YYYY-MM-DD."""
     s = s.strip().rstrip(".,")
@@ -280,36 +345,51 @@ def _fallback_classify(text: str, categories: list[dict]) -> dict:
             "rationale": f"Keyword match: {', '.join(hits)}" if hits else "No category keywords found"}
 
 
+_QUESTIONS = {
+    "PENDING_APPROVAL": "Ask for copies of the pending statutory approvals and their expected dates.",
+    "EXPIRED_APPROVAL": "Ask whether the lapsed approvals have been renewed, with documentary proof.",
+    "CONSTRUCTION_DELAY": "Ask for the revised construction schedule and the reason for the delay.",
+    "PAST_PROMISED_COMPLETION": "Ask what compensation is offered for delay under Section 18 of RERA.",
+    "REGISTRATION_EXPIRED": "Verify on the K-RERA portal whether an extension application is pending.",
+    "REGISTRATION_EXPIRING": "Ask whether a registration extension has been applied for.",
+    "REGISTRATION_WITHDRAWN": "Read the authority's order on the K-RERA portal before paying anything.",
+    "REGISTRATION_REVOKED": "Read the authority's revocation order and ask how existing buyers are protected.",
+    "UNRESOLVED_COMPLAINTS": "Read the pending complaint orders on the K-RERA portal before booking.",
+    "ESCROW_NON_COMPLIANT": "Ask for the latest auditor certificate on the 70% project account.",
+    "EXCESS_WITHDRAWAL": "Ask for the CA certificate (Form 4) explaining withdrawals above the cost incurred.",
+    "WITHDRAWN_EXCEEDS_COLLECTED": "Ask where the money withdrawn beyond buyer collections came from and went.",
+    "ACTIVE_LITIGATION": "Ask for the status of pending court cases and whether any stay applies.",
+    "LOW_SALES": "Ask how the builder will fund construction given the slow bookings.",
+    "HIGH_DEBT": "Ask whether the project land is mortgaged and whether a lender NOC is needed for sale.",
+    "QPR_ANOMALY": "Ask the builder to explain the unusual figures in the latest quarterly report.",
+    "ML_HIGH_DISTRESS_RISK": "Check the builder's earlier projects and their delivery record on the portal.",
+    "NO_QPR_ON_PORTAL": "Ask for the latest quarterly progress report filed with K-RERA.",
+}
+
+
 def _fallback_summary(ctx: dict) -> dict:
-    p, s, flags = ctx["project"], ctx["score"], ctx["red_flags"]
-    comp = {k: s[k] for k in ("approval_score", "delay_score", "sales_score", "complaint_score", "builder_score")}
-    weakest = min(comp, key=comp.get).replace("_score", "")
-    strongest = max(comp, key=comp.get).replace("_score", "")
-    summary = (f"{p['name']} by {p['promoter_name']} has a rule-based health score of {s['total_score']}/100 "
-               f"({s['risk_band']} risk) with {len(flags)} red flag(s). "
-               f"The weakest component is {weakest} ({comp[weakest + '_score']}) and the strongest is "
-               f"{strongest} ({comp[strongest + '_score']}). "
-               + (f"Latest reported construction progress is {ctx['latest_qpr']['overall_pct_done']}%. "
-                  if ctx.get("latest_qpr") else "No quarterly progress report is on record. ")
-               + "This summary was generated by the offline rule-based engine.")
-    questions = {
-        "PENDING_APPROVAL": "Ask for copies of the pending statutory approvals and their expected dates.",
-        "EXPIRED_APPROVAL": "Ask whether the lapsed approvals have been renewed, with documentary proof.",
-        "CONSTRUCTION_DELAY": "Ask for the revised construction schedule and the reason for the delay.",
-        "PAST_PROMISED_COMPLETION": "Ask what compensation is offered for delay under Section 18 of RERA.",
-        "REGISTRATION_EXPIRED": "Verify on the RERA portal whether an extension application is pending.",
-        "REGISTRATION_EXPIRING": "Ask whether a registration extension has been applied for.",
-        "UNRESOLVED_COMPLAINTS": "Read the pending complaint orders on the RERA portal before booking.",
-        "ESCROW_NON_COMPLIANT": "Ask for the latest auditor certificate on the 70% escrow account.",
-        "ACTIVE_LITIGATION": "Ask for the status of pending court cases and whether any stay applies.",
-        "LOW_SALES": "Ask how the promoter will fund construction given the slow sales.",
-        "HIGH_DEBT": "Ask whether the project land is mortgaged and whether a lender NOC is needed for sale.",
-        "FUNDING_GAP": "Ask how the remaining construction cost will be funded.",
-    }
+    p, s, flags, ml = ctx["project"], ctx.get("score"), ctx["red_flags"], ctx.get("ml") or {}
+    if s:
+        comp = {k: s[k] for k in ("approval_score", "delay_score", "sales_score", "complaint_score", "builder_score")}
+        weakest = min(comp, key=comp.get).replace("_score", "")
+        strongest = max(comp, key=comp.get).replace("_score", "")
+        head = (f"{p['name']} by {p['promoter_name']} has a rule-based health score of {s['total_score']}/100 "
+                f"({s['risk_band']} risk) with {len(flags)} red flag(s). The weakest component is {weakest} "
+                f"({comp[weakest + '_score']}) and the strongest is {strongest} ({comp[strongest + '_score']}). ")
+    else:
+        comp = {}
+        head = (f"{p['name']} by {p['promoter_name']} has no rule-based score yet because its full portal "
+                f"details are not loaded. ")
+    if ml.get("probability") is not None:
+        head += (f"The statistical model puts the chance of distress for projects like this at "
+                 f"{round(float(ml['probability']) * 100)}% ({ml['ml_band']}). ")
+    head += (f"Latest reported construction progress is {ctx['latest_qpr']['overall_pct_done']}%. "
+             if ctx.get("latest_qpr") else "No quarterly progress report is on record. ")
     return {
-        "summary": summary,
+        "summary": head + "This summary was generated by the offline rule-based engine.",
         "key_risks": [{"flag_type": f["flag_type"], "explanation": f"{f['severity']}: {f['detail']}"} for f in flags],
-        "positives": [f"{k.replace('_score', '').title()} component scores {v}/100" for k, v in comp.items() if float(v) >= 85],
-        "questions_to_ask": [questions[f["flag_type"]] for f in flags if f["flag_type"] in questions][:5]
+        "positives": [f"{k.replace('_score', '').title()} component scores {v}/100" for k, v in comp.items()
+                      if float(v) >= 85],
+        "questions_to_ask": [_QUESTIONS[f["flag_type"]] for f in flags if f["flag_type"] in _QUESTIONS][:5]
                             or ["Ask for the latest quarterly progress report and the sanctioned plan."],
     }

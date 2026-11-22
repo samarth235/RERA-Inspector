@@ -10,9 +10,10 @@ PostgreSQL stores verified project records and computes an explainable 0-100 **p
 
 | Layer | Technology |
 |---|---|
-| Database | PostgreSQL 15+ (tested on 16) |
+| Database | PostgreSQL 16 (relational, verified facts) + MongoDB 7 (raw pages, documents, AI cache, model artifacts), via Docker |
 | Backend | Python 3.10+, FastAPI, psycopg2 |
-| AI | Claude API (`anthropic` SDK). Falls back to an offline rule-based engine if no API key is set |
+| AI explainer | Gemini (`gemini-3.8-flash`) on Vertex AI, `google-genai` SDK. Falls back to an offline rule-based engine |
+| ML | scikit-learn (HistGradientBoosting, IsolationForest), rapidfuzz |
 | Frontend | HTML, CSS, JavaScript, Chart.js |
 
 ## Setup
@@ -159,11 +160,24 @@ rule score and the model disagree.
 4. **Promote:** approved values are written to the verified tables in one transaction. This can update an existing project or create a new one. The project is then rescored.
 5. **Audit:** every AI call is logged in `ai_processing_run` with the task, model name and version, timestamps, status and raw JSON output.
 
-New complaints work the same way. The AI suggests a category and severity, and the category becomes verified data only after a reviewer approves it.
+**Complaint classification** (`python -m backend classify`): the portal publishes complaint subjects but no
+category. Gemini classifies each distinct text (batches of 40; identical texts are sent once). Results with
+confidence >= 0.85 are stored as `auto_approved` and become verified; the rest wait in the review queue.
+Every batch is one audited `ai_processing_run`, and each staged value records the complaint it belongs to
+(`extraction_staging.target_id`).
 
-Risk summaries are built only from verified rows and the rule-based flags. Any risk the model cites that does not match an actual flag is dropped.
+**Risk explanations** are built only from verified rows, the rule-based flags and the ML evidence (probability,
+top factors, QPR anomaly). The model must present the ML probability as a statistical estimate, and any risk it
+cites that does not match an actual flag is dropped.
 
-To use Claude, set `ANTHROPIC_API_KEY` in `.env`. The default model is `claude-opus-5-5`; you can change it with `RERA_AI_MODEL`. Requests use structured JSON output and server-side refusal fallback. Without a key, a keyword and regex engine runs instead, and every result is labelled `rule-based-fallback`.
+**Questions** (`pipeline.ask`): a buyer's question is answered only from the same facts. When the facts do not
+contain the answer the model returns `can_answer: false` instead of guessing.
+
+Setup: put `GOOGLE_CLOUD_PROJECT` (and optionally `GOOGLE_CLOUD_LOCATION`, default `global`) in `.env` and run
+`gcloud auth application-default login`. The model is `gemini-3.8-flash`, changeable with `RERA_AI_MODEL`.
+Responses use structured JSON output and are cached in MongoDB `ai_cache`, so a database rebuild never pays
+for the same call twice. Without a GCP project, a keyword and regex engine runs instead, and every result is
+labelled `rule-based-fallback`.
 
 ## Limitations
 

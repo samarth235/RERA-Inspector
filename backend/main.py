@@ -55,8 +55,8 @@ def stats():
                                   JOIN v_latest_score ls USING (score_id) GROUP BY 1 ORDER BY 2 DESC LIMIT 8"""),
         "by_state": fetch_all("""SELECT state, COUNT(*) AS projects, ROUND(AVG(total_score),1) AS avg_score
                                  FROM v_project_overview GROUP BY 1 ORDER BY 1"""),
-        "ai_mode": "claude" if ai.claude_enabled() else "offline",
-        "ai_model": ai.MODEL if ai.claude_enabled() else ai.FALLBACK_NAME,
+        "ai_mode": "gemini" if ai.ai_enabled() else "offline",
+        "ai_model": ai.engine_name(),
     }
 
 
