@@ -48,6 +48,7 @@ def main():
     index_only = fetch_one("SELECT project_id FROM project WHERE detail_level='index' LIMIT 1")["project_id"]
     d = ok(c.get(f"/api/projects/{full}"))
     assert d["score"] and d["flags"] is not None and d["ml"]["factors"] and d["qpr"]
+    assert d["builder"]["total_projects"] >= 1 and float(d["ml_model"]["cv_auc"]) > 0.5
     di = ok(c.get(f"/api/projects/{index_only}"))
     assert di["score"] is None and di["ml"] is not None
     ok(c.get("/api/projects/999999999"), 404)

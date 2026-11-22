@@ -1,10 +1,8 @@
 import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, date, flagLabel, inr, num, pct, useApi, USER_ID } from "../api.js";
-import { Band, ChartBox, COLORS, Empty, ErrorNote, Loading, Stamp, Status } from "../components.jsx";
+import { Band, ChartBox, COLORS, Empty, ErrorNote, Loading, Pager, Stamp, Status } from "../components.jsx";
 
-const SEVERITY_ORDER = ["Critical", "High", "Medium", "Low"];
-const COMPONENT_LABELS = { approval: "Approvals", delay: "Delay", sales: "Sales", complaint: "Complaints", builder: "Builder record" };
 const LINE_OPTIONS = { scales: { y: { min: 0, max: 100, ticks: { callback: (v) => `${v}%` } } } };
 const MONEY_OPTIONS = { scales: { y: { ticks: { callback: (v) => inr(v) } } } };
 
@@ -47,8 +45,8 @@ function Dossier({ d, id, watching, reloadWatch, reload }) {
         </div>
       </div>
 
-      <Verdict d={d} />
-      <Evidence d={d} />
+      <KeyFacts d={d} />
+      <Scores d={d} />
       <AiPanel d={d} id={id} reload={reload} />
       <Timeline d={d} />
       <Progress d={d} />
@@ -58,28 +56,193 @@ function Dossier({ d, id, watching, reloadWatch, reload }) {
   );
 }
 
-function Verdict({ d }) {
-  const { score, ml, overview: o } = d;
+// ---------------------------------------------------------------------------
+// Key facts: the data both scores are built from, shown before the scores
+// ---------------------------------------------------------------------------
+const TODAY = new Date().toISOString().slice(0, 10);
+const monthsBetween = (a, b) => Math.round((new Date(b) - new Date(a)) / (1000 * 60 * 60 * 24 * 30.44));
+
+function KeyFacts({ d }) {
+  const o = d.overview;
+  const b = d.builder || {};
+  const lastQ = d.qpr[d.qpr.length - 1];
+  const lastMoney = [...d.qpr].reverse().find((q) => q.amount_withdrawn != null);
+  const booked = d.inventory.reduce((s, i) => s + i.booked_units, 0);
+  const units = d.inventory.reduce((s, i) => s + i.sanctioned_units, 0);
+  const openC = d.complaints.filter((c) => ["Open", "Hearing"].includes(c.status)).length;
+  const late = !o.completion_applied_on && o.promised_completion < TODAY;
+  const topCat = Object.entries(d.complaints.reduce((m, c) => ({ ...m, [c.category || "Awaiting review"]: (m[c.category || "Awaiting review"] || 0) + 1 }), {}))
+    .sort((x, y) => y[1] - x[1])[0];
+
+  const groups = [
+    {
+      title: "Registration and delays", uses: "Health: delay. ML: promised time, registered late",
+      rows: [
+        ["Registered", date(o.approved_on)],
+        ["Completion promised", <>{date(o.promised_completion)}{late && <span className="flagword"> passed {monthsBetween(o.promised_completion, TODAY)} months ago</span>}</>],
+        ["Registration valid until", date(o.reg_valid_upto)],
+        ["Extensions", d.extensions.length ? `${d.extensions.length} (${d.extensions.map((e) => e.reason).join(", ")})` : "none"],
+      ],
+    },
+    {
+      title: "Construction", uses: "Health: delay, approvals",
+      rows: [
+        ["Complete", lastQ ? `${num(lastQ.overall_pct_done)}% (report for ${date(lastQ.quarter_end)})` : "no progress report published"],
+        ["Progress reports filed", d.qpr.length ? `${d.qpr.length}, ${d.qpr.filter((q) => q.is_late).length} late` : "none"],
+        ["Approvals and NOCs", d.approvals.length ? `${d.approvals.filter((a) => a.status === "Granted").length} of ${d.approvals.length} granted` : "none published"],
+      ],
+    },
+    {
+      title: "Sales and money", uses: "Health: sales. Warnings: withdrawals",
+      rows: [
+        ["Units booked", units ? `${num(booked)} of ${num(units)} (${pct(booked / units)})` : "not published"],
+        ["Paid in by buyers", lastMoney ? inr(lastMoney.amount_collected) : "—"],
+        ["Withdrawn from project account", lastMoney ? inr(lastMoney.amount_withdrawn) : "—"],
+        ["Construction cost spent", lastMoney ? inr(lastMoney.cost_incurred) : "—"],
+      ],
+    },
+    {
+      title: "Complaints on this project", uses: "Health: complaints",
+      rows: [
+        ["Filed", num(d.complaints.length)],
+        ["Still open", num(openC)],
+        ["Most common", topCat ? `${topCat[0]} (${topCat[1]})` : "—"],
+      ],
+    },
+    {
+      title: "Builder's track record", uses: "Health: builder record. ML: builder history",
+      rows: [
+        ["Projects on K-RERA", b.total_projects != null ? `${b.total_projects} (${b.completed} completed, ${b.ongoing} ongoing)` : "—"],
+        ["Past deadline or withdrawn", b.troubled != null ? num(b.troubled) : "—"],
+        ["Complaints against builder", b.complaints != null ? `${num(b.complaints)} (${num(b.open_complaints)} open)` : "—"],
+        ["Builder's other projects score", b.others_avg_score != null ? `${b.others_avg_score} on average` : "no other scored project"],
+      ],
+    },
+  ];
   return (
-    <section className="verdict" aria-label="Risk verdict">
-      <div className="stamp-in"><Stamp score={score?.total_score} band={score?.risk_band} /></div>
-      <div className="verdict-text">
-        {score ? (
-          <p>
-            The rules give this project <strong>{Math.round(score.total_score)} out of 100</strong> ({score.risk_band} risk),
-            based on {d.flags.length ? `${d.flags.length} red flag${d.flags.length > 1 ? "s" : ""}` : "no red flags"} in its
-            portal records. {d.rank && <>It ranks {d.rank.rank_in_district} of {d.rank.scored_in_district} scored projects in {o.district}.</>}
-          </p>
-        ) : (
-          <p className="notice">
-            Only the registration entry of this project is loaded, not its full portal details, so it has no
-            rule-based score yet. The estimate below and the registration history are still real data.
-          </p>
-        )}
-        {ml && <MlLine ml={ml} />}
+    <section aria-labelledby="facts-h">
+      <h2 id="facts-h">What the scores look at</h2>
+      <p className="muted">The records behind both scores below, taken from this project's K-RERA filings.</p>
+      <div className="facts-grid">
+        {groups.map((g) => (
+          <div key={g.title} className="fact-group">
+            <h3>{g.title}</h3>
+            <dl>{g.rows.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
+            <p className="uses">Used by {g.uses}</p>
+          </div>
+        ))}
       </div>
     </section>
   );
+}
+
+// ---------------------------------------------------------------------------
+// The two scores, side by side and kept apart
+// ---------------------------------------------------------------------------
+const COMPONENTS = [
+  { key: "approval", label: "Approvals", measures: "Share of the project's applicable NOCs that are granted. 70 when none are published.",
+    flags: ["PENDING_APPROVAL", "EXPIRED_APPROVAL"] },
+  { key: "delay", label: "Delay", measures: "Construction progress against time elapsed; minus 10 per extension, 5 per late report, 25 once the promised date has passed.",
+    flags: ["CONSTRUCTION_DELAY", "PAST_PROMISED_COMPLETION", "REGISTRATION_EXPIRED", "REGISTRATION_EXPIRING", "MULTIPLE_EXTENSIONS", "LATE_QPR_FILINGS", "NO_QPR_ON_PORTAL"] },
+  { key: "sales", label: "Sales", measures: "Units booked against what is expected at this stage. 50 when unit sales are not published.",
+    flags: ["LOW_SALES"] },
+  { key: "complaint", label: "Complaints", measures: "Unresolved complaints weighted by how serious their category is, per 100 units.",
+    flags: ["UNRESOLVED_COMPLAINTS"] },
+  { key: "builder", label: "Builder record", measures: "The builder's other projects' scores, years on K-RERA, disclosed litigation, project account on record.",
+    flags: ["ACTIVE_LITIGATION", "ESCROW_NON_COMPLIANT"] },
+];
+const IN_COMPONENTS = new Set(COMPONENTS.flatMap((c) => c.flags));
+const SEV_ORDER = ["Critical", "High", "Medium", "Low"];
+const bySeverity = (a, b) => SEV_ORDER.indexOf(a.severity) - SEV_ORDER.indexOf(b.severity);
+
+function Scores({ d }) {
+  return (
+    <section aria-labelledby="scores-h">
+      <h2 id="scores-h">Two separate scores</h2>
+      <p className="muted">
+        They answer different questions and are worked out independently, so they can disagree.
+      </p>
+      <div className="score-panels">
+        <HealthPanel d={d} />
+        <MlPanel d={d} />
+      </div>
+    </section>
+  );
+}
+
+function HealthPanel({ d }) {
+  const { score, overview: o } = d;
+  if (!score) {
+    return (
+      <div className="score-panel panel-health">
+        <p className="panel-kind">Health score, rule-based</p>
+        <Stamp score={null} size={120} />
+        <p>Not scored: only this project's registration entry is loaded, not its full portal details.</p>
+      </div>
+    );
+  }
+  const weight = Object.fromEntries(d.weights.map((w) => [w.component, Number(w.weight)]));
+  const flags = [...d.flags].sort(bySeverity);
+  const outside = flags.filter((f) => !IN_COMPONENTS.has(f.flag_type));
+  const capped = ["Withdrawn", "Revoked"].includes(o.status);
+  return (
+    <div className="score-panel panel-health">
+      <p className="panel-kind">Health score, rule-based</p>
+      <div className="panel-head">
+        <div className="stamp-in"><Stamp score={score.total_score} band={score.risk_band} size={132} /></div>
+        <p>
+          <strong>Is this project behaving well right now?</strong> Fixed rules in the database check its filings.
+          Higher is better: Low risk is 75 and up, High risk below 50.
+          {d.rank && <> Ranks {d.rank.rank_in_district} of {d.rank.scored_in_district} scored projects in {o.district}.</>}
+        </p>
+      </div>
+      <table className="breakdown">
+        <thead><tr><th>Part</th><th className="num">Score</th><th className="num">Weight</th><th className="num">Points</th></tr></thead>
+        {COMPONENTS.map((c) => {
+          const s = Number(score[`${c.key}_score`]);
+          const own = flags.filter((f) => c.flags.includes(f.flag_type));
+          return (
+            <tbody key={c.key}>
+              <tr className="part-row">
+                <th scope="row">{c.label}<span className="cell-sub">{c.measures}</span></th>
+                <td className="num"><Meter value={s} />{Math.round(s)}</td>
+                <td className="num">{pct(weight[c.key])}</td>
+                <td className="num">{(s * (weight[c.key] || 0)).toFixed(1)}</td>
+              </tr>
+              {own.map((f) => (
+                <tr key={f.flag_type} className="flag-row">
+                  <td colSpan={4}><span className={`sev sev-${f.severity.toLowerCase()}`}>{f.severity}</span> <b>{flagLabel(f.flag_type)}</b>: {f.detail}</td>
+                </tr>
+              ))}
+            </tbody>
+          );
+        })}
+        <tfoot>
+          <tr><th scope="row">Total</th><td /><td className="num">100%</td><td className="num"><b>{Math.round(score.total_score)}</b></td></tr>
+        </tfoot>
+      </table>
+      {capped && <p className="notice">The registration was {o.status.toLowerCase()} by the authority, so the total is capped at 40 whatever the parts add up to.</p>}
+      {outside.length > 0 && (
+        <>
+          <h3>Other warnings</h3>
+          <p className="muted">Raised by the rules or the ML checks; they do not change the number above.</p>
+          <ul className="evidence">
+            {outside.map((f) => (
+              <li key={f.flag_type}>
+                <span className={`sev sev-${f.severity.toLowerCase()}`}>{f.severity}</span>
+                <div><strong>{flagLabel(f.flag_type)}</strong><span>{f.detail}</span></div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+function Meter({ value }) {
+  const tone = value >= 75 ? "low" : value >= 50 ? "moderate" : "high";
+  return <span className={`meter meter-${tone}`} aria-hidden="true"><i style={{ width: `${value}%` }} /></span>;
 }
 
 function factorValue(f) {
@@ -90,72 +253,65 @@ function factorValue(f) {
   return f.feature_value;
 }
 
-function MlLine({ ml }) {
+function MlPanel({ d }) {
+  const { ml, ml_model: m } = d;
+  if (!ml) {
+    return (
+      <div className="score-panel panel-ml">
+        <p className="panel-kind">ML estimate, statistical</p>
+        <p>No estimate for this project.</p>
+      </div>
+    );
+  }
+  const p = Number(ml.probability);
   const max = Math.max(0.05, ...ml.factors.map((f) => Math.abs(Number(f.delta))));
   return (
-    <div className="ml-line">
-      <p style={{ marginBottom: ".25rem" }}>
-        Among similar past projects, <strong>{pct(ml.probability)}</strong> ran into trouble (withdrawn, over a year
-        late, or complained about). ML estimate: <Band band={ml.ml_band} kind="ml" />
-      </p>
-      <p className="muted" style={{ fontSize: ".875rem" }}>
-        A statistical estimate from registration-time facts, not a finding about this project.
-        {ml.outcome_known && <> This project's real outcome is already known: {ml.actual_label ? "it did run into trouble" : "it did not"}.</>}
-      </p>
+    <div className="score-panel panel-ml">
+      <p className="panel-kind">ML estimate, statistical</p>
+      <div className="panel-head">
+        <div className="gauge" role="img" aria-label={`${pct(p)} estimated chance of trouble, ${ml.ml_band}`}>
+          <b>{pct(p)}</b>
+          <Band band={ml.ml_band} kind="ml" />
+          <span className="gauge-bar"><i style={{ left: `calc(${p * 100}% - 1.5px)` }} /></span>
+        </div>
+        <p>
+          <strong>How did projects like this one turn out?</strong> Of past Karnataka projects with a similar profile
+          at registration, this share ended up withdrawn, over a year late, or complained about.
+          Lower is better. It describes similar projects, not a finding about this one.
+        </p>
+      </div>
       {ml.factors.length > 0 && (
-        <ul className="factors" aria-label="What moved the estimate">
-          {ml.factors.map((f) => {
-            const v = Number(f.delta);
-            const w = `${(Math.abs(v) / max) * 50}%`;
-            return (
-              <li key={f.feature}>
-                <span>{f.feature}: <b>{factorValue(f)}</b></span>
-                <span className="factor-bar" aria-hidden="true"><i className={v > 0 ? "up" : "down"} style={{ width: w }} /></span>
-                <span className={v > 0 ? "sev-high" : "sev-low"} style={{ textAlign: "right" }}>{v > 0 ? "+" : ""}{Math.round(v * 100)} pts</span>
-              </li>
-            );
-          })}
-        </ul>
+        <>
+          <h3>What moved the estimate</h3>
+          <p className="muted">Each fact compared with a typical project: red pushes the chance up, green pulls it down.</p>
+          <ul className="factors" aria-label="What moved the estimate">
+            {ml.factors.map((f) => {
+              const v = Number(f.delta);
+              return (
+                <li key={f.feature}>
+                  <span>{f.feature}: <b>{factorValue(f)}</b></span>
+                  <span className="factor-bar" aria-hidden="true"><i className={v > 0 ? "up" : "down"} style={{ width: `${(Math.abs(v) / max) * 50}%` }} /></span>
+                  <span className={v > 0 ? "sev-high" : "sev-low"} style={{ textAlign: "right" }}>{v > 0 ? "+" : ""}{Math.round(v * 100)} pts</span>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+      {ml.anomaly?.is_anomaly && (
+        <p className="notice">Unusual progress report (quarter ending {date(ml.anomaly.quarter_end)}): {ml.anomaly.reason}.</p>
+      )}
+      {ml.outcome_known && (
+        <p className="muted">This project's own outcome is already known: it {ml.actual_label ? "did" : "did not"} run into trouble.</p>
+      )}
+      {m && (
+        <p className="muted small">
+          Gradient-boosting model trained on {num(m.n_train)} projects with known outcomes, using only facts known on the
+          day each was registered. Accuracy (AUC, 0.5 = coin toss, 1 = perfect): {Number(m.cv_auc).toFixed(2)} in
+          cross-validation, {Number(m.temporal_auc).toFixed(2)} on later projects. <Link to="/method">How it works</Link>
+        </p>
       )}
     </div>
-  );
-}
-
-function Evidence({ d }) {
-  if (!d.score) return null;
-  const flags = [...d.flags].sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity));
-  const comp = ["approval", "delay", "sales", "complaint", "builder"];
-  const weight = Object.fromEntries(d.weights.map((w) => [w.component, Number(w.weight)]));
-  return (
-    <section>
-      <h2>Why: the evidence</h2>
-      {flags.length ? (
-        <ul className="evidence">
-          {flags.map((f) => (
-            <li key={f.flag_type}>
-              <span className={`sev sev-${f.severity.toLowerCase()}`}>{f.severity}</span>
-              <div><strong>{flagLabel(f.flag_type)}</strong><span>{f.detail}</span></div>
-            </li>
-          ))}
-        </ul>
-      ) : <Empty>No rule raised a flag for this project.</Empty>}
-      <h3>How the score adds up</h3>
-      <div className="table-wrap" style={{ maxWidth: "40rem" }}>
-        <table>
-          <thead><tr><th>Part</th><th className="num">Score</th><th className="num">Weight</th><th className="num">Adds</th></tr></thead>
-          <tbody>
-            {comp.map((c) => (
-              <tr key={c}>
-                <td>{COMPONENT_LABELS[c]}</td>
-                <td className="num">{Math.round(d.score[`${c}_score`])}</td>
-                <td className="num">{pct(weight[c])}</td>
-                <td className="num">{(d.score[`${c}_score`] * (weight[c] || 0)).toFixed(1)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </section>
   );
 }
 
@@ -313,7 +469,11 @@ function Progress({ d }) {
   );
 }
 
+const COMPLAINTS_PER_PAGE = 10;
+
 function Complaints({ d, id, reload }) {
+  const [offset, setOffset] = useState(0);
+  const shown = d.complaints.slice(offset, offset + COMPLAINTS_PER_PAGE);
   const [text, setText] = useState("");
   const [relief, setRelief] = useState("");
   const [state, setState] = useState(null);
@@ -332,7 +492,7 @@ function Complaints({ d, id, reload }) {
         <div className="table-wrap">
           <table>
             <thead><tr><th>Filed</th><th>Complaint</th><th>Category</th><th>Status</th></tr></thead>
-            <tbody>{d.complaints.map((c) => (
+            <tbody>{shown.map((c) => (
               <tr key={c.complaint_id}>
                 <td>{date(c.filed_on)}<span className="cell-sub">{c.complaint_no}</span></td>
                 <td>{c.relief_sought || c.description}
@@ -346,6 +506,12 @@ function Complaints({ d, id, reload }) {
           </table>
         </div>
       ) : <Empty>No complaint against this project is on record.</Empty>}
+      {d.complaints.length > COMPLAINTS_PER_PAGE && (
+        <>
+          <p className="muted small">Showing {offset + 1}–{Math.min(offset + COMPLAINTS_PER_PAGE, d.complaints.length)} of {d.complaints.length}, newest first.</p>
+          <Pager total={d.complaints.length} limit={COMPLAINTS_PER_PAGE} offset={offset} onChange={setOffset} />
+        </>
+      )}
       <details style={{ marginTop: "1.25rem" }}>
         <summary>Report a problem with this project</summary>
         <form onSubmit={file} style={{ maxWidth: "40rem", marginTop: ".75rem" }}>

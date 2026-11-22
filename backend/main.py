@@ -214,6 +214,23 @@ def project_detail(pid: int):
                                   FROM complaint c LEFT JOIN complaint_category cc USING (category_id)
                                   WHERE c.project_id=%s ORDER BY c.filed_on DESC"""),
             "rank": one("SELECT * FROM v_district_ranking WHERE project_id=%s"),
+            # the builder's record, as the scores see it (direct query: the ranking view scans every builder)
+            "builder": one("""
+                SELECT COUNT(*)                                                         AS total_projects,
+                       COUNT(*) FILTER (WHERE p.status = 'Completed')                   AS completed,
+                       COUNT(*) FILTER (WHERE p.status = 'Ongoing')                     AS ongoing,
+                       COUNT(*) FILTER (WHERE p.status IN ('Lapsed','Withdrawn','Revoked','Stalled')) AS troubled,
+                       ROUND(AVG(ls.total_score) FILTER (WHERE p.project_id <> %s), 1)  AS others_avg_score,
+                       (SELECT COUNT(*) FROM complaint c LEFT JOIN project cp USING (project_id)
+                         WHERE COALESCE(c.promoter_id, cp.promoter_id) = %s)            AS complaints,
+                       (SELECT COUNT(*) FROM complaint c LEFT JOIN project cp USING (project_id)
+                         WHERE COALESCE(c.promoter_id, cp.promoter_id) = %s
+                           AND c.status IN ('Open','Hearing'))                          AS open_complaints
+                FROM project p LEFT JOIN v_latest_score ls USING (project_id)
+                WHERE p.promoter_id = %s""", pid, ov["promoter_id"], ov["promoter_id"], ov["promoter_id"]),
+            "ml_model": fetch_one("""SELECT version, n_train, metrics->'cv5'->>'auc' AS cv_auc,
+                                            metrics->'temporal'->>'auc' AS temporal_auc
+                                     FROM ml_model WHERE task = 'distress' AND is_active"""),
             "history": many("""SELECT computed_on, total_score, risk_band FROM v_score_history
                                WHERE project_id=%s ORDER BY computed_on"""),
             "summary": one("""SELECT s.summary_text, s.created_on, r.model_name FROM ai_summary s
