@@ -1,4 +1,22 @@
-import { useEffect, useRef } from "react";
+import { Component, useEffect, useRef } from "react";
+
+/** A crash inside one page shows a message instead of blanking the whole app. */
+export class PageBoundary extends Component {
+  state = { error: null };
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidUpdate(prev) {
+    if (prev.resetKey !== this.props.resetKey && this.state.error) this.setState({ error: null });
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="error" role="alert">
+        <p>This page hit an error: {this.state.error.message}</p>
+        <button className="btn-quiet" onClick={() => this.setState({ error: null })}>Try again</button>
+      </div>
+    );
+  }
+}
 import Chart from "chart.js/auto";
 import { Link } from "react-router-dom";
 

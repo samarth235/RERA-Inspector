@@ -9,7 +9,7 @@ export default function Builders() {
   const [params, setParams] = useSearchParams();
   const f = { q: params.get("q") || "", sort: params.get("sort") || "projects", offset: params.get("offset") || "" };
   const [q, setQ] = useState(f.q);
-  useEffect(() => setQ(f.q), [f.q]);
+  useEffect(() => { setQ(f.q); }, [f.q]);
   const res = useApi(`/builders?${qs({ ...f, limit: LIMIT })}`);
   const set = (k, v) => {
     const next = new URLSearchParams(params);

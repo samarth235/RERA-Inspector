@@ -11,7 +11,7 @@ export default function Projects() {
   const f = Object.fromEntries(["q", "district", "status", "band", "ml_band", "sort", "scored", "offset"]
     .map((k) => [k, params.get(k) || ""]));
   const [q, setQ] = useState(f.q);
-  useEffect(() => setQ(f.q), [f.q]);
+  useEffect(() => { setQ(f.q); }, [f.q]);
   const districts = useApi("/districts");
   const res = useApi(`/projects?${qs({ ...f, sort: f.sort || "score_asc", limit: LIMIT })}`);
 

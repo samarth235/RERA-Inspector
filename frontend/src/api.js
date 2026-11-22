@@ -23,7 +23,7 @@ export function useApi(path) {
       .then((data) => setState({ data, error: null, loading: false }))
       .catch((error) => setState({ data: null, error, loading: false }));
   }, [path]);
-  useEffect(load, [load]);
+  useEffect(() => { load(); }, [load]);
   return { ...state, reload: load };
 }
 

@@ -615,4 +615,5 @@ def spa(path: str):
     f = (FRONTEND / path).resolve()
     if path and f.is_file() and FRONTEND.resolve() in f.parents:      # no path traversal
         return FileResponse(f)
-    return FileResponse(FRONTEND / "index.html")
+    # never cache the shell: it names the hashed asset files of the current build
+    return FileResponse(FRONTEND / "index.html", headers={"Cache-Control": "no-cache"})

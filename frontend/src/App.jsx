@@ -1,6 +1,7 @@
 import { NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { useEffect } from "react";
 import { useApi, USER_ID } from "./api.js";
+import { PageBoundary } from "./components.jsx";
 import Home from "./pages/Home.jsx";
 import Projects from "./pages/Projects.jsx";
 import Project from "./pages/Project.jsx";
@@ -19,7 +20,8 @@ const NAV = [
 
 export default function App() {
   const { pathname } = useLocation();
-  useEffect(() => window.scrollTo(0, 0), [pathname]);
+  // block body: some browsers return a Promise from scrollTo, which React would call as a cleanup
+  useEffect(() => { window.scrollTo(0, 0); }, [pathname]);
   const notes = useApi(`/users/${USER_ID}/notifications`);
   const unread = (notes.data || []).filter((n) => !n.is_read).length;
   const stats = useApi("/stats");
@@ -45,6 +47,7 @@ export default function App() {
         </nav>
       </header>
       <main id="main">
+        <PageBoundary resetKey={pathname}>
         <Routes>
           <Route path="/" element={<Home stats={stats} />} />
           <Route path="/projects" element={<Projects />} />
@@ -58,6 +61,7 @@ export default function App() {
           <Route path="/method" element={<Method />} />
           <Route path="*" element={<p className="empty">This page does not exist. Use the menu above.</p>} />
         </Routes>
+        </PageBoundary>
       </main>
       <footer className="footer">
         <p>
