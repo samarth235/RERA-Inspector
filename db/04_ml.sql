@@ -60,7 +60,7 @@ CREATE INDEX idx_ml_prediction_project ON ml_prediction (project_id);
 -- latest active-model prediction per project
 CREATE OR REPLACE VIEW v_ml_risk AS
 SELECT p.project_id, p.probability, p.outcome_known, p.actual_label, m.version, m.model_id,
-       -- bands chosen on observed outcomes: >= 0.85 -> 98% of known cases were in distress
+       -- held-out check: >= 0.85 -> 91% of known cases were in distress, < 0.55 -> 42%
        CASE WHEN p.probability >= 0.85 THEN 'High'
             WHEN p.probability >= 0.55 THEN 'Moderate' ELSE 'Low' END AS ml_band
 FROM ml_prediction p JOIN ml_model m ON m.model_id = p.model_id AND m.is_active AND m.task = 'distress';

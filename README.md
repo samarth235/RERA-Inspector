@@ -147,8 +147,8 @@ Evaluation of the distress model (labels are real outcomes, 6,714 projects):
 
 On the temporal test the boosted model is only level with the logistic baseline, so most of its edge comes
 from cross-validation; we report both rather than pick one.
-Calibration is close (predicted 0.70 -> observed 0.70). The ML band is High at >= 0.85: 97.8% of projects
-above that line with a known outcome were in distress. `v_rule_vs_ml` lists projects where the
+Calibration is close (predicted 0.70 -> observed 0.70). The ML band is High at >= 0.85: on projects held out of
+training, 90.9% above that line were in distress (41.5% in the Low band, so Low is not "safe"). `v_rule_vs_ml` lists projects where the
 rule score and the model disagree.
 
 ## AI workflow

@@ -133,7 +133,7 @@ Bugs found by testing and fixed (useful for the report's testing chapter):
 |---|---|
 | Projects | 9,136 loaded; 3,251 scored; 2,281 of 2,283 ongoing projects scored |
 | Health score bands | 1,556 Low, 1,553 Moderate, 142 High |
-| Distress model | AUC 0.73 (cross-validated), 0.67 on later projects; High band 97.8% observed distress |
+| Distress model | AUC 0.73 (cross-validated), 0.67 on later projects; High band 90.9% observed distress on held-out projects |
 | Anomaly finder | 94 unusual quarterly reports among 1,864 projects |
 | Complaints | 6,941; 2,642 linked to a project by matching; 5,889 categorised automatically, 1,052 for review |
 | Rules vs ML | 363 strong disagreements, listed for a closer look |

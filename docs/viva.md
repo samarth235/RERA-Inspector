@@ -91,7 +91,7 @@ e.g. R.B. Methre Layout. They are kept separate on purpose; averaging them would
 
 **Why so many Low vs High?**
 The label is broad (withdrawn, or 12+ months late, or any complaint), so 66% of past projects meet it and the model
-leans risky. That is why the High band starts at 0.85, where 97.8% really were in distress.
+leans risky. That is why the High band starts at 0.85, where 90.9% of held-out projects really were in distress.
 
 **Which should a buyer trust?**
 The health score for today's status; the ML for what usually happens with this kind of project and builder. When

@@ -107,13 +107,17 @@ report both rather than pick the better one. The temporal test is harder partly 
 **Calibration** (cross-validated): predicted 0.13 → observed 0.15, 0.31 → 0.35, 0.52 → 0.54, 0.70 → 0.69,
 0.90 → 0.88.
 
-**Bands**, chosen on observed outcomes:
+**Bands**, with the distress rate measured on projects held out of training (5-fold cross-validation,
+30 December 2026):
 
-| ML band | Probability | Projects | Observed distress rate (known outcomes) |
+| ML band | Probability | Projects | Observed distress rate (held out) |
 |---|---|---|---|
-| High | ≥ 0.85 | 1,650 | 97.8% |
-| Moderate | 0.55 – 0.85 | 4,799 | 72.7% |
-| Low | < 0.55 | 2,687 | 27.9% |
+| High | ≥ 0.85 | 1,650 | 90.9% |
+| Moderate | 0.55 – 0.85 | 4,799 | 69.3% |
+| Low | < 0.55 | 2,687 | 41.5% |
+
+The stored predictions for labelled projects come from a model that trained on them, so rates computed from the
+database look better than this. Low still means about 4 in 10 were in distress, so it is not "safe".
 
 **Explanations.** For each project every feature is reset to a typical value (median / mode) and the change in
 probability is recorded (occlusion). The top 5 go to `ml_contribution` and are shown as factor bars, e.g.
