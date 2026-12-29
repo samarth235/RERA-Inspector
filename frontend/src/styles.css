@@ -103,7 +103,10 @@ a.btn-quiet { display: inline-block; color: var(--ink); text-decoration: none; }
 .filters input[type="search"] { width: 22rem; max-width: 100%; }
 
 /* ---------- home: search is the hero ---------- */
-.hero { padding: 2.5rem 0 1.5rem; max-width: 48rem; }
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 38rem); gap: 1rem 2rem; padding: 1rem 0 1.5rem; }
+.hero > div { padding-top: 2rem; }
+.hero h1 { font-size: clamp(2rem, 1.3rem + 2vw, 2.75rem); }
+.hero .facts { display: grid; grid-template-columns: repeat(2, minmax(0, max-content)); gap: 1.25rem 2rem; }
 .hero h1 { font-size: clamp(2rem, 1.3rem + 3vw, 3.25rem); line-height: 1.08; margin-bottom: 1rem; }
 .search-big { display: flex; gap: .5rem; margin-top: 1.5rem; }
 .search-big input { flex: 1; font-size: 1.125rem; padding: .85rem 1rem; border-width: 2px; border-color: var(--ink); }
@@ -113,6 +116,47 @@ a.btn-quiet { display: inline-block; color: var(--ink); text-decoration: none; }
 .facts b { font-size: 1.5rem; font-weight: 700; }
 .facts span { color: var(--muted); font-size: .875rem; }
 .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 2rem 3rem; }
+
+/* ---------- home: district map ---------- */
+.kmap { margin: 0; position: relative; }
+.kmap-stage { position: relative; }
+.kmap svg { display: block; width: 100%; height: clamp(520px, calc(100vh - 12rem), 660px); filter: drop-shadow(5px 7px 0 rgb(27 36 56 / .09)); }
+.kmap path { stroke: var(--sheet); stroke-width: 1.6; stroke-linejoin: round; }
+.kmap a:focus-visible { outline: none; } /* the ink outline below marks the focused district */
+.kmap .kmap-outline { fill: none; stroke: var(--ink); stroke-width: 4; pointer-events: none; }
+.kmap text { font-size: 18px; font-weight: 700; fill: var(--ink); text-anchor: middle; dominant-baseline: middle; pointer-events: none; }
+.kmap text.on-dark { fill: #fff; }
+.kmap-projects { --q0: #dfe6f6; --q1: #bac8ea; --q2: #8ea3da; --q3: #4963b4; --q4: #213579; }
+.kmap-lapsed { --q0: #fae7e3; --q1: #f2c2ba; --q2: #e8988d; --q3: #bd443a; --q4: #86190f; }
+.kmap .q0 { fill: var(--q0); background: var(--q0); }
+.kmap .q1 { fill: var(--q1); background: var(--q1); }
+.kmap .q2 { fill: var(--q2); background: var(--q2); }
+.kmap .q3 { fill: var(--q3); background: var(--q3); }
+.kmap .q4 { fill: var(--q4); background: var(--q4); }
+.kmap-toggle { position: absolute; top: 0; left: 0; z-index: 1; display: flex; border: 1px solid var(--ink); border-radius: var(--radius); overflow: hidden; }
+.kmap-toggle button { border: 0; background: var(--sheet); padding: .35rem .75rem; font-size: .875rem; font-weight: 600; cursor: pointer; }
+.kmap-toggle button[aria-pressed="true"] { background: var(--ink); color: #fff; }
+.kmap-toggle button:focus-visible { outline-offset: -3px; outline-color: #8ea3da; }
+.kmap-card { position: absolute; bottom: 0; left: 0; width: 13.5rem; background: var(--sheet); border: 1px solid var(--rule); border-top: 4px solid var(--ink); border-radius: var(--radius); padding: .7rem .85rem; }
+.kmap-card h2 { margin: 0 0 .35rem; font-size: 1.0625rem; }
+.kmap-card dl { margin: 0; font-size: .8125rem; }
+.kmap-card dl div { display: flex; justify-content: space-between; gap: .5rem; padding: .2rem 0; border-top: 1px solid var(--paper); }
+.kmap-card dt { color: var(--muted); }
+.kmap-card dd { margin: 0; font-weight: 700; }
+.kmap-card p { display: grid; margin: .4rem 0 0; font-size: .8125rem; font-weight: 600; }
+.kmap figcaption { margin-top: .75rem; font-size: .8125rem; color: var(--muted); }
+.kmap-legend { display: flex; flex-wrap: wrap; gap: .25rem .9rem; margin: 0 0 .4rem; padding: 0; list-style: none; color: var(--ink); }
+.kmap-legend li { display: flex; align-items: center; gap: .35rem; }
+.kmap-legend i { width: .9rem; height: .9rem; border-radius: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  .kmap a path { animation: kmap-in .45s ease-out both; transition: fill .25s; }
+  @keyframes kmap-in { from { opacity: 0; } }
+}
+@media (max-width: 960px) {
+  .hero { grid-template-columns: minmax(0, 1fr); }
+  .kmap svg { height: auto; margin-top: 2.5rem; }
+  .kmap-card { position: static; width: auto; margin-top: .75rem; }
+}
 
 /* ---------- tables ---------- */
 .table-wrap { overflow-x: auto; background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--radius); }

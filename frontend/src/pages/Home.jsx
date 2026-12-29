@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { flagLabel, num, useApi } from "../api.js";
 import { Band, ChartBox, COLORS, ErrorNote, Loading } from "../components.jsx";
+import KarnatakaMap from "../KarnatakaMap.jsx";
 
 const BAR_OPTIONS = { indexAxis: "y", scales: { x: { grid: { display: false } } } };
 
@@ -19,26 +20,29 @@ export default function Home({ stats }) {
   return (
     <>
       <section className="hero">
-        <h1>Check a Karnataka RERA project before you pay</h1>
-        <p className="lede">
-          Delays, extensions, complaints and the builder's track record, pulled from the K-RERA portal and checked
-          against fixed rules. Every risk comes with the record it is based on.
-        </p>
-        <form className="search-big" role="search"
-              onSubmit={(e) => { e.preventDefault(); go(`/projects?q=${encodeURIComponent(q.trim())}`); }}>
-          <label htmlFor="home-q" className="skip">Project, builder, registration number or taluk</label>
-          <input id="home-q" type="search" value={q} onChange={(e) => setQ(e.target.value)} autoFocus
-                 placeholder="Project, builder, RERA number or taluk, e.g. Sobha, Anekal" />
-          <button className="btn">Search projects</button>
-        </form>
-        {t && (
-          <ul className="facts">
-            <li><b>{num(t.projects)}</b><span>registered projects</span></li>
-            <li><b>{num(t.scored_projects)}</b><span>scored from full portal details</span></li>
-            <li><b>{num(t.promoters)}</b><span>builders</span></li>
-            <li><b>{num(t.complaints)}</b><span>complaints on record</span></li>
-          </ul>
-        )}
+        <div>
+          <h1>Check a Karnataka RERA project before you pay</h1>
+          <p className="lede">
+            Delays, extensions, complaints and the builder's track record, pulled from the K-RERA portal and checked
+            against fixed rules. Every risk comes with the record it is based on.
+          </p>
+          <form className="search-big" role="search"
+                onSubmit={(e) => { e.preventDefault(); go(`/projects?q=${encodeURIComponent(q.trim())}`); }}>
+            <label htmlFor="home-q" className="skip">Project, builder, registration number or taluk</label>
+            <input id="home-q" type="search" value={q} onChange={(e) => setQ(e.target.value)} autoFocus
+                   placeholder="Try Sobha or Anekal" />
+            <button className="btn">Search projects</button>
+          </form>
+          {t && (
+            <ul className="facts">
+              <li><b>{num(t.projects)}</b><span>registered projects</span></li>
+              <li><b>{num(t.scored_projects)}</b><span>scored from full portal details</span></li>
+              <li><b>{num(t.promoters)}</b><span>builders</span></li>
+              <li><b>{num(t.complaints)}</b><span>complaints on record</span></li>
+            </ul>
+          )}
+        </div>
+        {stats.data && <KarnatakaMap rows={stats.data.by_district} />}
       </section>
 
       {stats.loading && <Loading />}
@@ -81,23 +85,6 @@ export default function Home({ stats }) {
                 </table>
               </div>
             ) : <p className="muted">No project views logged yet. Open a project and it will show up here.</p>}
-          </section>
-          <section>
-            <h2>Districts</h2>
-            <div className="table-wrap">
-              <table>
-                <thead><tr><th>District</th><th className="num">Projects</th><th className="num">Scored</th><th className="num">Avg score</th></tr></thead>
-                <tbody>
-                  {stats.data.by_district.map((d) => (
-                    <tr key={d.district}>
-                      <td><Link to={`/projects?district=${encodeURIComponent(d.district)}`}>{d.district}</Link></td>
-                      <td className="num">{num(d.projects)}</td><td className="num">{num(d.scored)}</td>
-                      <td className="num">{d.avg_score ?? "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
           </section>
         </div>
       )}

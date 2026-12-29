@@ -81,8 +81,12 @@ def stats():
         "top_flags": fetch_all("""SELECT flag_type, COUNT(*) AS n FROM red_flag rf
                                   JOIN v_latest_score ls USING (score_id) GROUP BY 1 ORDER BY 2 DESC LIMIT 10"""),
         "by_district": fetch_all("""SELECT district, COUNT(*) AS projects, COUNT(total_score) AS scored,
-                                           ROUND(AVG(total_score),1) AS avg_score
-                                    FROM v_project_overview GROUP BY 1 ORDER BY 2 DESC LIMIT 12"""),
+                                           ROUND(AVG(total_score),1) AS avg_score,
+                                           COUNT(*) FILTER (WHERE status = 'Ongoing') AS ongoing,
+                                           COUNT(*) FILTER (WHERE status = 'Lapsed')  AS lapsed,
+                                           COUNT(*) FILTER (WHERE risk_band = 'High') AS high_risk,
+                                           COALESCE(SUM(open_complaints), 0)::int     AS open_complaints
+                                    FROM v_project_overview GROUP BY 1 ORDER BY 2 DESC"""),
         "complaint_categories": fetch_all("""SELECT COALESCE(cc.name, 'Unclassified') AS category, COUNT(*) AS n
                                              FROM complaint c LEFT JOIN complaint_category cc USING (category_id)
                                              GROUP BY 1 ORDER BY 2 DESC"""),
